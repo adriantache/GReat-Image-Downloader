@@ -7,6 +7,7 @@ interface WifiUtil {
         ssid: String,
         password: String,
         bssid: String?, // The new, optional BSSID for the "fast path"
+        forceReconnect: Boolean = false,
     ): Pair<Boolean, String?> // Returns success status and the new BSSID if found
 
     suspend fun suggestNetwork(): String

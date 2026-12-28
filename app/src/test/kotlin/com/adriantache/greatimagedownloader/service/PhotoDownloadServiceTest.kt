@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
 import com.adriantache.greatimagedownloader.domain.DownloadPhotosUseCase
+import com.adriantache.greatimagedownloader.domain.ble.BleUtil
 import com.adriantache.greatimagedownloader.domain.ble.ConnectionStage
+import com.adriantache.greatimagedownloader.domain.ble.FakeBleUtil
 import com.adriantache.greatimagedownloader.domain.data.FakeRepository
 import com.adriantache.greatimagedownloader.domain.data.Repository
 import com.adriantache.greatimagedownloader.domain.data.model.PhotoDownloadInfo
@@ -523,6 +525,10 @@ class PhotoDownloadServiceTest {
         Thread.sleep(250)
 
         assertThat(dataTransferTool.errorFlow.value?.value).isEqualTo(DomainError.StorageFull)
+        assertThat(dataTransferTool.errorDetailsFlow.value)
+            .contains("photo1.jpg")
+            .contains("Wi-Fi bound:")
+            .contains("Pings:")
         io.mockk.coVerify(exactly = 0) { mockRepo.shutDownCamera() }
     }
 
@@ -618,6 +624,127 @@ class PhotoDownloadServiceTest {
         service.onStartCommand(intent, 0, 1)
 
         verify(exactly = 0) { mockUseCase.startBackgroundSync() }
+    }
+
+    @Test
+    fun `download sends sequential ping heartbeat at start and every 10 seconds between photos`() {
+        val mockRepo = mockk<Repository>(relaxed = true)
+        var currentTimeMs = 1_000L
+        var photoDownloadCalls = 0
+
+        coEvery { mockRepo.pingCamera() } returns Result.success(Unit)
+        coEvery { mockRepo.shutDownCamera() } returns Result.success(Unit)
+        every { mockRepo.downloadMediaToStorage(any()) } answers {
+            val photo = firstArg<PhotoFile>()
+            photoDownloadCalls++
+            // Advance clock by 6s per photo:
+            // photo 1 starts at 1s -> ping #1
+            // photo 2 starts at 7s (6s elapsed < 10s) -> no ping
+            // photo 3 starts at 13s (12s elapsed >= 10s) -> ping #2
+            currentTimeMs += 6_000L
+            flowOf(Result.success(PhotoDownloadInfo(photo.name, "content://media/${photo.name}", 100, Kbps(500.0))))
+        }
+
+        stopKoin()
+        startKoin {
+            modules(
+                module {
+                    single<Repository> { mockRepo }
+                    single { dataTransferTool }
+                    single<WifiUtil> { fakeWifiUtil }
+                }
+            )
+        }
+
+        val service = serviceController.create().get()
+        service.clockMs = { currentTimeMs }
+
+        val photos = arrayListOf(
+            PhotoFileItem("100RICOH", "photo1.jpg"),
+            PhotoFileItem("100RICOH", "photo2.jpg"),
+            PhotoFileItem("100RICOH", "photo3.jpg"),
+        )
+        val intent = Intent(context, PhotoDownloadService::class.java).apply {
+            action = PhotoDownloadService.Actions.START.name
+            putParcelableArrayListExtra(PhotoDownloadService.PHOTOS_LIST_EXTRA, photos)
+        }
+
+        service.onStartCommand(intent, 0, 1)
+        Thread.sleep(300)
+
+        assertThat(photoDownloadCalls).isEqualTo(3)
+        io.mockk.coVerify(exactly = 2) { mockRepo.pingCamera() }
+        assertThat(dataTransferTool.downloadFinishedFlow.value?.value).isEqualTo(Unit)
+    }
+
+    @Test
+    fun `CameraDisconnected mid-download wakes camera via BLE, forces Wi-Fi reconnect, and completes transfer`() {
+        val mockRepo = mockk<Repository>(relaxed = true)
+        val fakeBleUtil = FakeBleUtil()
+        val photo1 = PhotoDownloadInfo("photo1.jpg", "content://media/1", 100, Kbps(500.0))
+        val photo2 = PhotoDownloadInfo("photo2.jpg", "content://media/2", 100, Kbps(500.0))
+        var photo2Attempts = 0
+
+        // First Wi-Fi forceReconnect fails (camera AP went away), then succeeds after BLE wake-up
+        fakeWifiUtil.connectResultsQueue = ArrayDeque(
+            listOf(
+                Pair(false, null),
+                Pair(true, "AA:BB:CC:DD:EE:FF"),
+            )
+        )
+
+        coEvery { mockRepo.pingCamera() } returns Result.success(Unit)
+        coEvery { mockRepo.getWifiDetails() } returns Result.success(
+            com.adriantache.greatimagedownloader.domain.data.model.WifiDetails("RICOH_GR", "12345678", "AA:BB:CC:DD:EE:FF")
+        )
+        coEvery { mockRepo.shutDownCamera() } returns Result.success(Unit)
+        every { mockRepo.downloadMediaToStorage(any()) } answers {
+            val photo = firstArg<PhotoFile>()
+            if (photo.name == "photo1.jpg") {
+                flowOf(Result.success(photo1))
+            } else {
+                photo2Attempts++
+                if (photo2Attempts == 1) {
+                    flowOf(Result.failure(DomainException(DomainError.CameraDisconnected)))
+                } else {
+                    flowOf(Result.success(photo2))
+                }
+            }
+        }
+
+        stopKoin()
+        startKoin {
+            modules(
+                module {
+                    single<Repository> { mockRepo }
+                    single { dataTransferTool }
+                    single<WifiUtil> { fakeWifiUtil }
+                    single<BleUtil> { fakeBleUtil }
+                }
+            )
+        }
+
+        val service = serviceController.create().get()
+        service.bleRecoveryRetryDelayMs = 10L
+
+        val photos = arrayListOf(
+            PhotoFileItem("100RICOH", "photo1.jpg"),
+            PhotoFileItem("100RICOH", "photo2.jpg"),
+        )
+        val intent = Intent(context, PhotoDownloadService::class.java).apply {
+            action = PhotoDownloadService.Actions.START.name
+            putParcelableArrayListExtra(PhotoDownloadService.PHOTOS_LIST_EXTRA, photos)
+        }
+
+        service.onStartCommand(intent, 0, 1)
+        Thread.sleep(900)
+
+        assertThat(photo2Attempts).isEqualTo(2)
+        assertThat(fakeWifiUtil.forceReconnectCalledCount).isGreaterThanOrEqualTo(2)
+        assertThat(fakeBleUtil.wakeCalledCount).isEqualTo(1)
+        assertThat(fakeBleUtil.disconnectCalledCount).isGreaterThanOrEqualTo(1)
+        assertThat(dataTransferTool.errorFlow.value).isNull()
+        assertThat(dataTransferTool.downloadFinishedFlow.value?.value).isEqualTo(Unit)
     }
 
     @Test

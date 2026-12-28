@@ -17,6 +17,7 @@ class DataTransferTool {
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
     val errorFlow = MutableStateFlow<Event<DomainError>?>(null)
+    val errorDetailsFlow = MutableStateFlow<String?>(null)
     val downloadFinishedFlow = MutableStateFlow<Event<Unit>?>(null)
     val serviceStateFlow = MutableStateFlow(ServiceState.IDLE)
     val widgetStateFlow = MutableStateFlow<WidgetState>(WidgetState.Idle)
@@ -46,6 +47,7 @@ class DataTransferTool {
     fun reset() {
         imageFlow.value = null
         errorFlow.value = null
+        errorDetailsFlow.value = null
         downloadFinishedFlow.value = null
         serviceStateFlow.value = ServiceState.IDLE
         connectionStageFlow.value = null

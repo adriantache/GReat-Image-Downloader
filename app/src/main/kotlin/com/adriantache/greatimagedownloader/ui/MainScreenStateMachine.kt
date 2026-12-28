@@ -3,9 +3,12 @@ package com.adriantache.greatimagedownloader.ui
 import android.content.Context
 import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -225,7 +228,18 @@ private fun HandleEvent(
         is Events.ErrorDialog -> AlertDialog(
             onDismissRequest = event.onDismiss,
             title = { Text("Error") },
-            text = { Text(getErrorMessage(event.error)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(getErrorMessage(event.error))
+                    if (!event.details.isNullOrBlank()) {
+                        Text(
+                            text = event.details,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            },
             confirmButton = {
                 TextButton(onClick = event.onRetry) {
                     Text("Retry".uppercase())

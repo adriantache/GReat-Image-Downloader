@@ -7,5 +7,8 @@ sealed interface DomainError {
     data class Unknown(val message: String?) : DomainError
 }
 
-class DomainException(val domainError: DomainError) : Exception()
+class DomainException(
+    val domainError: DomainError,
+    val details: String? = null,
+) : Exception(details)
 

@@ -67,11 +67,12 @@ class WifiUtilImpl(
         ssid: String,
         password: String,
         bssid: String?, // The new, optional BSSID for the "fast path"
+        forceReconnect: Boolean,
     ): Pair<Boolean, String?> = connectMutex.withLock { // Returns success status and the new BSSID if found
         val cleanSsid = ssid.removeSurrounding("\"")
         targetCameraSsid = cleanSsid
 
-        if (isAlreadyConnected(cleanSsid)) {
+        if (!forceReconnect && isAlreadyConnected(cleanSsid)) {
             val resolvedBssid = findBssidFromScanResults(cleanSsid)
                 ?: latestBssid
                 ?: bssid?.takeIf { isValidBssid(it) }

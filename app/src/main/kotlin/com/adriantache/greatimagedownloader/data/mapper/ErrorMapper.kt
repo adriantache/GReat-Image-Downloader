@@ -7,7 +7,9 @@ import com.adriantache.greatimagedownloader.data.storage.error.WifiStorageExcept
 import com.adriantache.greatimagedownloader.domain.model.DomainError
 import com.adriantache.greatimagedownloader.domain.model.DomainException
 
-fun Throwable.toDomainException(): DomainException {
+fun Throwable.toDomainException(details: String? = null): DomainException {
+    if (this is DomainException) return this
+
     val domainError = when (this) {
         is CameraException.CameraDisconnected -> DomainError.CameraDisconnected
         is CameraException.NetworkError -> DomainError.NetworkError
@@ -19,11 +21,30 @@ fun Throwable.toDomainException(): DomainException {
         is WifiStorageException.Unknown -> DomainError.Unknown(cause.message)
         is PreferencesStorageException.SerializationError -> DomainError.Unknown("Serialization error: ${cause.message}")
         is PreferencesStorageException.Unknown -> DomainError.Unknown(cause.message)
-        is DomainException -> return this
         else -> DomainError.Unknown(message)
     }
 
-    return DomainException(domainError)
+    val resolvedDetails = details ?: when (this) {
+        is CameraException.NetworkError -> formatThrowable(cause)
+        is FilesStorageException.NetworkError -> "Stream IO: ${formatThrowable(cause)}"
+        is FilesStorageException.FileCreationError -> "MediaStore file creation failed"
+        is FilesStorageException.StorageFull -> "No space left on device"
+        is FilesStorageException.Unknown -> formatThrowable(cause)
+        is WifiStorageException.Unknown -> formatThrowable(cause)
+        is PreferencesStorageException.SerializationError -> formatThrowable(cause)
+        is PreferencesStorageException.Unknown -> formatThrowable(cause)
+        is CameraException.Unknown -> message
+        is CameraException.CameraDisconnected -> "SocketTimeoutException"
+        else -> formatThrowable(this)
+    }
+
+    return DomainException(domainError, resolvedDetails)
+}
+
+private fun formatThrowable(t: Throwable): String {
+    val name = t::class.simpleName ?: "Exception"
+    val msg = t.message?.takeIf { it.isNotBlank() }
+    return if (msg != null) "$name: $msg" else name
 }
 
 /**

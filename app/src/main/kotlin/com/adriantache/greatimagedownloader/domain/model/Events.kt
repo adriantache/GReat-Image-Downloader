@@ -30,6 +30,7 @@ sealed interface Events {
 
     data class ErrorDialog(
         val error: DomainError,
+        val details: String? = null,
         val onRetry: () -> Unit,
         val onDismiss: () -> Unit,
     ) : Events

@@ -111,7 +111,8 @@ class DownloadPhotosUseCaseImpl(
         scope.launch {
             dataTransferTool.errorFlow.collect { eventValue ->
                 val error = eventValue?.value ?: return@collect
-                onError(error)
+                val details = dataTransferTool.errorDetailsFlow.value
+                onError(error, details)
             }
         }
 
@@ -193,12 +194,16 @@ class DownloadPhotosUseCaseImpl(
         }
     }
 
-    private fun onError(error: DomainError) {
+    private fun onError(
+        error: DomainError,
+        details: String? = null,
+    ) {
         AppLogger.e(
             tag = "DownloadPhotosUseCase",
-            message = "onError: $error",
+            message = "onError: $error (${details.orEmpty()})",
             keys = mapOf(
                 "error_type" to (error::class.simpleName ?: "Unknown"),
+                "error_details" to (details ?: "none"),
                 "ui_state" to (state.value::class.simpleName ?: "Unknown"),
                 "service_state" to dataTransferTool.serviceStateFlow.value.name,
                 "connection_stage" to (dataTransferTool.connectionStageFlow.value?.name ?: "none"),
@@ -227,6 +232,7 @@ class DownloadPhotosUseCaseImpl(
         event.value = Event(
             Events.ErrorDialog(
                 error = error,
+                details = details,
                 onRetry = {
                     event.value = null
 
@@ -817,8 +823,17 @@ class DownloadPhotosUseCaseImpl(
                         message = "getCameraPhotoList failed: ${throwable.message}",
                         throwable = throwable,
                     )
-                    val error = (throwable as? DomainException)?.domainError ?: DomainError.Unknown(throwable.message)
-                    onError(error)
+                    val domainEx = throwable as? DomainException
+                    val error = domainEx?.domainError ?: DomainError.Unknown(throwable.message)
+                    val details = buildString {
+                        append("Stage: Fetching photo list")
+                        val cause = domainEx?.details ?: throwable.message ?: throwable::class.simpleName
+                        if (!cause.isNullOrBlank()) {
+                            append("\nCause: $cause")
+                        }
+                        append("\nWi-Fi bound: ${wifiUtil.ensureBound()}")
+                    }
+                    onError(error, details)
                 }
             )
         }

@@ -8,10 +8,12 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.ServiceCompat
 import androidx.glance.appwidget.updateAll
 import com.adriantache.greatimagedownloader.domain.DownloadPhotosUseCase
+import com.adriantache.greatimagedownloader.domain.ble.BleUtil
 import com.adriantache.greatimagedownloader.domain.ble.ConnectionStage
 import com.adriantache.greatimagedownloader.domain.data.Repository
 import com.adriantache.greatimagedownloader.domain.data.model.PhotoDownloadInfo
@@ -60,6 +62,9 @@ class PhotoDownloadService : Service(), KoinComponent {
     // Used to interrupt download without corrupting current file.
     @Volatile
     private var continueDownload = false
+
+    internal var clockMs: () -> Long = { SystemClock.elapsedRealtime() }
+    internal var bleRecoveryRetryDelayMs: Long = 3_000L
 
     private class StopRequestedException : Exception("Download stopped by user")
 
@@ -325,7 +330,10 @@ class PhotoDownloadService : Service(), KoinComponent {
         }
     }
 
-    private fun handleError(error: DomainError) {
+    private fun handleError(
+        error: DomainError,
+        details: String? = null,
+    ) {
         val message = when (error) {
             DomainError.CameraDisconnected -> "Camera connection lost."
             DomainError.StorageFull -> "Storage full!"
@@ -335,19 +343,26 @@ class PhotoDownloadService : Service(), KoinComponent {
 
         AppLogger.e(
             tag = "PhotoDownloadService",
-            message = "handleError: $error -> $message",
+            message = "handleError: $error -> $message (${details.orEmpty()})",
             keys = mapOf(
                 "error_type" to (error::class.simpleName ?: "Unknown"),
+                "error_details" to (details ?: "none"),
                 "service_state" to dataTransferTool.serviceStateFlow.value.name,
                 "connection_stage" to (dataTransferTool.connectionStageFlow.value?.name ?: "none"),
                 "wifi_bound" to wifiUtil.ensureBound().toString(),
             ),
         )
 
+        val notificationMessage = if (!details.isNullOrBlank()) {
+            "$message $details"
+        } else {
+            message
+        }
         val notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        notificationManager.notify(2, getErrorNotification(this, message))
+        notificationManager.notify(2, getErrorNotification(this, notificationMessage))
 
         dataTransferTool.widgetStateFlow.value = WidgetState.Error
+        dataTransferTool.errorDetailsFlow.value = details
         dataTransferTool.errorFlow.value = Event(error)
     }
 
@@ -356,9 +371,15 @@ class PhotoDownloadService : Service(), KoinComponent {
         currentJob: Job?,
     ) {
         val sortedPhotos = photosToDownload.sortedWith(compareBy({ it.directory }, { it.name }))
+        val downloadStartedAtMs = clockMs()
+        var lastPingTimeMs = -1L
+        var pingsSucceeded = 0
+        var pingsFailed = 0
+        var lastRecoverySummary: String? = null
         Log.d("PhotoDownloadService", "downloadPhotos: Beginning download of ${sortedPhotos.size} photos")
         var isError = false
         var terminalError: DomainError? = null
+        var terminalErrorDetails: String? = null
         val completedPhotos = mutableListOf<PhotoFile>()
 
         for (index in sortedPhotos.indices) {
@@ -377,13 +398,39 @@ class PhotoDownloadService : Service(), KoinComponent {
 
             Log.d("PhotoDownloadService", "downloadPhotos: [${index + 1}/${sortedPhotos.size}] Starting ${photo.directory}/${photo.name}")
 
-            // Ensure we are bound (or reconnected) to the camera's Wi-Fi network before requesting the file
-            ensureCameraWifiConnected()
+            // Ensure we are bound (or reconnected / woken via BLE) to the camera's Wi-Fi network before requesting the file
+            val wifiReady = ensureCameraWifiConnected(forceReconnect = false, allowBleWake = true) { summary ->
+                lastRecoverySummary = summary
+            }
+
+            // Send a sequential /v1/ping heartbeat every ~10s between photos so the Ricoh GR III
+            // resets its Auto Power Off / wireless idle timer without concurrent HTTP collisions.
+            val nowMs = clockMs()
+            if (wifiReady && continueDownload && (lastPingTimeMs < 0L || nowMs - lastPingTimeMs >= PING_INTERVAL_MS)) {
+                val pingResult = runCatching { repository.pingCamera() }.getOrNull()
+                if (pingResult?.isFailure == true) {
+                    pingsFailed++
+                    AppLogger.w(
+                        "PhotoDownloadService",
+                        "Keep-alive ping failed before photo ${index + 1}/${sortedPhotos.size} (elapsed=${(nowMs - downloadStartedAtMs) / 1000}s); attempting recovery",
+                    )
+                    if (ensureCameraWifiConnected(forceReconnect = true, allowBleWake = true) { summary ->
+                            lastRecoverySummary = summary
+                        }
+                    ) {
+                        lastPingTimeMs = clockMs()
+                        updateNotification(index + 1, sortedPhotos.size)
+                    }
+                } else {
+                    pingsSucceeded++
+                    lastPingTimeMs = nowMs
+                }
+            }
 
             // Refresh camera status (battery / thermal) infrequently rather than before every photo
             // to minimize HTTP connection churn on the camera's single-threaded server.
             // Skip index 0 because fetchPhotosFromCamera() just queried camera status.
-            if (index > 0 && index % 10 == 0) {
+            if (index > 0 && index % 10 == 0 && continueDownload) {
                 val status = runCatching { repository.getCameraStatus().getOrNull() }.getOrNull()
                 if (status != null) {
                     dataTransferTool.cameraStatusFlow.value = status
@@ -392,6 +439,8 @@ class PhotoDownloadService : Service(), KoinComponent {
 
             var photoDownloaded = false
             var lastDomainError: DomainError? = null
+            var lastCauseDetails: String? = null
+            var lastAttemptProgress = 0
             val maxRetries = 4
 
             for (attempt in 1..maxRetries) {
@@ -412,6 +461,7 @@ class PhotoDownloadService : Service(), KoinComponent {
                             onSuccess = { info ->
                                 lastUri = info.uri
                                 lastProgress = info.downloadProgress
+                                lastAttemptProgress = info.downloadProgress
                                 dataTransferTool.emitImageProgress(info)
                                 if (info.downloadProgress == 100) {
                                     completedPhotos.add(photo)
@@ -428,8 +478,12 @@ class PhotoDownloadService : Service(), KoinComponent {
                                     }
                                 }
 
-                                lastDomainError = (throwable as? DomainException)?.domainError
+                                val domainEx = throwable as? DomainException
+                                lastDomainError = domainEx?.domainError
                                     ?: DomainError.Unknown(throwable.message)
+                                lastCauseDetails = domainEx?.details
+                                    ?: throwable.message
+                                    ?: throwable::class.simpleName
                             }
                         )
                     }
@@ -461,8 +515,22 @@ class PhotoDownloadService : Service(), KoinComponent {
                 }
 
                 if (attemptFailed && attempt < maxRetries) {
-                    AppLogger.w("PhotoDownloadService", "Download of ${photo.name} failed (attempt $attempt/$maxRetries, error: $lastDomainError). Retrying...")
-                    ensureCameraWifiConnected(forceReconnect = attempt >= 2)
+                    val elapsedSeconds = (clockMs() - downloadStartedAtMs) / 1000
+                    AppLogger.w(
+                        "PhotoDownloadService",
+                        "Download of ${photo.name} failed (attempt $attempt/$maxRetries, error=$lastDomainError, cause=$lastCauseDetails, elapsed=${elapsedSeconds}s, photo=${index + 1}/${sortedPhotos.size}). Retrying...",
+                    )
+                    val shouldForceReconnect = attempt >= 2 || lastDomainError == DomainError.CameraDisconnected
+                    val reconnected = ensureCameraWifiConnected(
+                        forceReconnect = shouldForceReconnect,
+                        allowBleWake = shouldForceReconnect,
+                    ) { summary ->
+                        lastRecoverySummary = summary
+                    }
+                    if (reconnected) {
+                        lastPingTimeMs = -1L // Send a fresh ping after recovery
+                        updateNotification(index + 1, sortedPhotos.size)
+                    }
                     delay(500L * attempt)
                 }
             }
@@ -470,12 +538,29 @@ class PhotoDownloadService : Service(), KoinComponent {
             if (!photoDownloaded && continueDownload) {
                 isError = true
                 terminalError = lastDomainError ?: DomainError.NetworkError
+                val elapsedSeconds = ((clockMs() - downloadStartedAtMs) / 1000).coerceAtLeast(0)
+                val elapsedText = formatElapsed(elapsedSeconds)
+                val wifiBoundNow = wifiUtil.ensureBound()
+                terminalErrorDetails = buildString {
+                    append("Photo ${index + 1}/${sortedPhotos.size} (${photo.name}, $lastAttemptProgress%) after $elapsedText")
+                    if (!lastCauseDetails.isNullOrBlank()) {
+                        append("\nCause: $lastCauseDetails")
+                    }
+                    append("\nWi-Fi bound: $wifiBoundNow | Pings: $pingsSucceeded ok, $pingsFailed fail")
+                    if (!lastRecoverySummary.isNullOrBlank()) {
+                        append("\nRecovery: $lastRecoverySummary")
+                    }
+                }
                 AppLogger.e(
                     tag = "PhotoDownloadService",
-                    message = "All $maxRetries attempts failed for ${photo.name}: $terminalError",
+                    message = "All $maxRetries attempts failed for ${photo.name}: $terminalError ($terminalErrorDetails)",
                     keys = mapOf(
                         "photo_name" to photo.name,
                         "photo_index" to "${index + 1}/${sortedPhotos.size}",
+                        "elapsed_seconds" to elapsedSeconds.toString(),
+                        "pings_ok" to pingsSucceeded.toString(),
+                        "pings_fail" to pingsFailed.toString(),
+                        "recovery" to (lastRecoverySummary ?: "none"),
                     ),
                 )
                 break
@@ -506,7 +591,7 @@ class PhotoDownloadService : Service(), KoinComponent {
 
         if (isError && continueDownload) {
             dataTransferTool.serviceStateFlow.value = ServiceState.IDLE
-            handleError(terminalError ?: DomainError.NetworkError)
+            handleError(terminalError ?: DomainError.NetworkError, terminalErrorDetails)
             refreshWidget()
         } else {
             dataTransferTool.widgetStateFlow.value = if (!continueDownload) {
@@ -528,33 +613,119 @@ class PhotoDownloadService : Service(), KoinComponent {
         }
     }
 
-    private suspend fun ensureCameraWifiConnected(forceReconnect: Boolean = false): Boolean {
+    private suspend fun ensureCameraWifiConnected(
+        forceReconnect: Boolean = false,
+        allowBleWake: Boolean = false,
+        onRecoveryOutcome: ((String) -> Unit)? = null,
+    ): Boolean {
         if (!forceReconnect && wifiUtil.ensureBound()) {
             return true
         }
 
         val wifiDetails = runCatching { repository.getWifiDetails().getOrNull() }.getOrNull()
-        val ssid = wifiDetails?.ssid?.takeIf { it.isNotBlank() }
-        val password = wifiDetails?.password
+        var ssid = wifiDetails?.ssid?.takeIf { it.isNotBlank() }
+        var password = wifiDetails?.password
+        val bssid = wifiDetails?.bssid
         if (ssid == null || password == null) {
+            onRecoveryOutcome?.invoke("Missing Wi-Fi credentials")
             return wifiUtil.ensureBound()
         }
 
         AppLogger.w(
             "PhotoDownloadService",
-            "ensureCameraWifiConnected: Reconnecting to camera Wi-Fi (ssid=$ssid, forceReconnect=$forceReconnect)",
+            "ensureCameraWifiConnected: Reconnecting to camera Wi-Fi (ssid=$ssid, forceReconnect=$forceReconnect, allowBleWake=$allowBleWake)",
         )
-        val (connected, newBssid) = wifiUtil.connectToWifi(ssid, password, wifiDetails.bssid)
+        val (connected, newBssid) = wifiUtil.connectToWifi(
+            ssid = ssid,
+            password = password,
+            bssid = bssid,
+            forceReconnect = forceReconnect,
+        )
         if (connected) {
-            val resolvedBssid = newBssid?.takeIf { it.isNotBlank() } ?: wifiDetails.bssid
-            if (resolvedBssid != wifiDetails.bssid) {
+            val resolvedBssid = newBssid?.takeIf { it.isNotBlank() } ?: bssid
+            if (resolvedBssid != bssid) {
                 runCatching { repository.saveWifiDetails(WifiDetails(ssid, password, resolvedBssid)) }
             }
             wifiUtil.ensureBound()
+            onRecoveryOutcome?.invoke("Wi-Fi reconnected (force=$forceReconnect)")
             return true
         }
 
-        return wifiUtil.ensureBound()
+        if (!allowBleWake || !continueDownload) {
+            onRecoveryOutcome?.invoke("Wi-Fi reconnect failed (BLE skipped)")
+            return false
+        }
+
+        val bleUtil = getKoin().getOrNull<BleUtil>()
+        if (bleUtil == null) {
+            onRecoveryOutcome?.invoke("Wi-Fi reconnect failed (BLE unavailable)")
+            return false
+        }
+        AppLogger.w(
+            "PhotoDownloadService",
+            "ensureCameraWifiConnected: Wi-Fi reconnect failed; attempting BLE camera wake-up and Wi-Fi recovery",
+        )
+        updateStatusNotification(
+            title = "Reconnecting to camera...",
+            message = "Waking camera via Bluetooth...",
+        )
+
+        val bleWifiDetails = runCatching { bleUtil.wakeAndEnableCameraWifi() }.getOrNull()
+        if (!continueDownload) {
+            bleUtil.disconnect()
+            return false
+        }
+
+        ssid = bleWifiDetails?.ssid?.takeIf { it.isNotBlank() } ?: ssid
+        password = bleWifiDetails?.password?.takeIf { it.isNotBlank() } ?: password
+
+        val maxRecoveryAttempts = 3
+        for (recoveryAttempt in 1..maxRecoveryAttempts) {
+            if (!continueDownload) break
+            updateStatusNotification(
+                title = "Reconnecting to camera...",
+                message = "Rejoining camera Wi-Fi ($recoveryAttempt/$maxRecoveryAttempts)...",
+            )
+            val attemptBssid = if (recoveryAttempt < maxRecoveryAttempts) bssid else null
+            val (reconnected, recoveredBssid) = wifiUtil.connectToWifi(
+                ssid = ssid,
+                password = password,
+                bssid = attemptBssid,
+                forceReconnect = true,
+            )
+            if (reconnected) {
+                bleUtil.disconnect()
+                val resolvedBssid = recoveredBssid?.takeIf { it.isNotBlank() } ?: bssid
+                if (resolvedBssid != bssid) {
+                    runCatching { repository.saveWifiDetails(WifiDetails(ssid, password, resolvedBssid)) }
+                }
+                wifiUtil.ensureBound()
+                AppLogger.d(
+                    "PhotoDownloadService",
+                    "ensureCameraWifiConnected: BLE wake + Wi-Fi recovery succeeded on attempt $recoveryAttempt/$maxRecoveryAttempts",
+                )
+                onRecoveryOutcome?.invoke("BLE wake + Wi-Fi rejoined on attempt $recoveryAttempt")
+                return true
+            }
+            if (recoveryAttempt < maxRecoveryAttempts) {
+                delay(bleRecoveryRetryDelayMs)
+            }
+        }
+
+        bleUtil.disconnect()
+        val bleResult = if (bleWifiDetails != null) "BLE wake OK" else "BLE wake no-details"
+        onRecoveryOutcome?.invoke("Wi-Fi failed, $bleResult, Wi-Fi rejoin failed ($maxRecoveryAttempts tries)")
+        AppLogger.w(
+            "PhotoDownloadService",
+            "ensureCameraWifiConnected: BLE wake + Wi-Fi recovery failed after $maxRecoveryAttempts attempts",
+        )
+        return false
+    }
+
+    private fun formatElapsed(elapsedSeconds: Long): String {
+        val minutes = elapsedSeconds / 60
+        val seconds = elapsedSeconds % 60
+        return if (minutes > 0) "${minutes}m ${seconds}s" else "${seconds}s"
     }
 
     private suspend fun updateLatestDownloadedPhotos(
@@ -653,5 +824,6 @@ class PhotoDownloadService : Service(), KoinComponent {
     companion object {
         const val PHOTOS_LIST_EXTRA = "photos_list_extra"
         const val WIFI_DETAILS_EXTRA = "wifi_details_extra"
+        private const val PING_INTERVAL_MS = 10_000L
     }
 }

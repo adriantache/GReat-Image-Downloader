@@ -7,14 +7,22 @@ class FakeWifiUtil : WifiUtil {
     var ensureBoundResult = true
 
     var connectCalledCount = 0
+    var forceReconnectCalledCount = 0
     var cleanupCalledCount = 0
     var ensureBoundCalledCount = 0
     val connectedBssids = mutableListOf<String?>()
+    var connectResultsQueue: ArrayDeque<Pair<Boolean, String?>> = ArrayDeque()
 
-    override suspend fun connectToWifi(ssid: String, password: String, bssid: String?): Pair<Boolean, String?> {
+    override suspend fun connectToWifi(
+        ssid: String,
+        password: String,
+        bssid: String?,
+        forceReconnect: Boolean,
+    ): Pair<Boolean, String?> {
         connectCalledCount++
+        if (forceReconnect) forceReconnectCalledCount++
         connectedBssids.add(bssid)
-        return connectResult
+        return connectResultsQueue.removeFirstOrNull() ?: connectResult
     }
 
     override val isWifiDisabled: Boolean

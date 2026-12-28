@@ -165,7 +165,12 @@ class RepositoryImpl(
                 is IOException -> CameraException.NetworkError(e)
                 else -> CameraException.Unknown(e?.message)
             }
-            Result.failure(exception.toDomainException())
+            val causeDetail = lastException?.let { e ->
+                val name = e::class.simpleName ?: "Exception"
+                val msg = e.message?.takeIf { it.isNotBlank() }
+                if (msg != null) "getPhotos: $name: $msg" else "getPhotos: $name"
+            }
+            Result.failure(exception.toDomainException(details = causeDetail))
         }
     }
 
@@ -199,7 +204,10 @@ class RepositoryImpl(
                     is IOException -> CameraException.NetworkError(e)
                     else -> CameraException.Unknown(e.message)
                 }
-                emit(Result.failure(exception.toDomainException()))
+                val name = e::class.simpleName ?: "Exception"
+                val msg = e.message?.takeIf { it.isNotBlank() }
+                val causeDetail = if (msg != null) "getPhoto: $name: $msg" else "getPhoto: $name"
+                emit(Result.failure(exception.toDomainException(details = causeDetail)))
             }
         }.flowOn(ioDispatcher)
     }
