@@ -131,12 +131,19 @@ class QuickDownloadActionCallback : ActionCallback, KoinComponent {
         val repository = getKoin().getOrNull<Repository>()
 
         val currentState = dataTransferTool?.widgetStateFlow?.value ?: WidgetState.Idle
-        val isBusy = currentState is WidgetState.Connecting ||
+        val serviceState = dataTransferTool?.serviceStateFlow?.value ?: DataTransferTool.ServiceState.IDLE
+        if (currentState is WidgetState.Stopping || serviceState == DataTransferTool.ServiceState.STOPPING) {
+            AppLogger.d("QuickDownloadWidget", "onAction: ignored while stopping")
+            return
+        }
+
+        val isBusy = serviceState != DataTransferTool.ServiceState.IDLE ||
+            currentState is WidgetState.Connecting ||
             currentState is WidgetState.Checking ||
             currentState is WidgetState.Downloading
 
         AppLogger.setKey("flow_source", "widget")
-        AppLogger.d("QuickDownloadWidget", "onAction: widgetState=$currentState, isBusy=$isBusy")
+        AppLogger.d("QuickDownloadWidget", "onAction: widgetState=$currentState, serviceState=$serviceState, isBusy=$isBusy")
 
         if (isBusy) {
             AppLogger.d("QuickDownloadWidget", "onAction: stopping active transfer")

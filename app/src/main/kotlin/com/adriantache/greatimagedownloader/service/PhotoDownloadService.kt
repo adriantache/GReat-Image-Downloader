@@ -46,8 +46,12 @@ class PhotoDownloadService : Service(), KoinComponent {
     private val dataTransferTool: DataTransferTool by inject()
     private val wifiUtil: WifiUtil by inject()
 
+    private val serviceLock = Any()
+
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
+
+    @Volatile
     private var downloadJob: Job? = null
 
     @Volatile
@@ -56,6 +60,8 @@ class PhotoDownloadService : Service(), KoinComponent {
     // Used to interrupt download without corrupting current file.
     @Volatile
     private var continueDownload = false
+
+    private class StopRequestedException : Exception("Download stopped by user")
 
     override fun onBind(p0: Intent?): IBinder? = null
 
@@ -111,13 +117,7 @@ class PhotoDownloadService : Service(), KoinComponent {
                     ServiceState.DOWNLOADING -> {
                         hasEnteredActiveState = true
                         Log.d("PhotoDownloadService", "serviceStateFlow collector: DOWNLOADING (downloadJobActive=${downloadJob?.isActive})")
-                        if (downloadJob?.isActive != true) {
-                            val pending = dataTransferTool.consumePendingPhotos()
-                            Log.d("PhotoDownloadService", "serviceStateFlow collector: consumed ${pending.size} pending photos")
-                            if (pending.isNotEmpty()) {
-                                start(pending)
-                            }
-                        }
+                        startDownloadIfNotRunning(disconnectIfEmpty = false)
                     }
 
                     ServiceState.STOPPING -> {
@@ -128,8 +128,15 @@ class PhotoDownloadService : Service(), KoinComponent {
                     }
 
                     ServiceState.IDLE -> {
-                        if (hasEnteredActiveState && downloadJob?.isActive != true) {
-                            hasEnteredActiveState = false
+                        val shouldStop = synchronized(serviceLock) {
+                            if (hasEnteredActiveState && downloadJob?.isActive != true) {
+                                hasEnteredActiveState = false
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (shouldStop) {
                             refreshWidget()
                             stopSelf()
                         }
@@ -175,46 +182,61 @@ class PhotoDownloadService : Service(), KoinComponent {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         AppLogger.d("PhotoDownloadService", "onStartCommand: action=${intent?.action}, serviceState=${dataTransferTool.serviceStateFlow.value}")
-        when (intent?.action) {
+        if (intent == null) {
+            val isIdle = synchronized(serviceLock) {
+                downloadJob?.isActive != true && dataTransferTool.serviceStateFlow.value == ServiceState.IDLE
+            }
+            if (isIdle) {
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
+
+        when (intent.action) {
             Actions.START.name -> {
                 Log.d("PhotoDownloadService", "onStartCommand: START")
-                hasEnteredActiveState = true
-                if (downloadJob?.isActive == true) {
-                    return START_STICKY
-                }
-                val inMemoryPhotos = dataTransferTool.consumePendingPhotos()
-                val photosToDownload = if (inMemoryPhotos.isNotEmpty()) {
-                    inMemoryPhotos
+                val parcelablePhotos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.extras?.getParcelableArrayList(PHOTOS_LIST_EXTRA, PhotoFileItem::class.java)
                 } else {
-                    val parcelablePhotos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.extras?.getParcelableArrayList(PHOTOS_LIST_EXTRA, PhotoFileItem::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.extras?.getParcelableArrayList(PHOTOS_LIST_EXTRA)
-                    }
-                    parcelablePhotos?.map { PhotoFile(it.directory, it.name) }
+                    @Suppress("DEPRECATION")
+                    intent.extras?.getParcelableArrayList(PHOTOS_LIST_EXTRA)
                 }
-                start(photosToDownload)
+                val fallbackPhotos = parcelablePhotos?.map { PhotoFile(it.directory, it.name) }
+                startDownloadIfNotRunning(
+                    fallbackPhotos = fallbackPhotos,
+                    disconnectIfEmpty = true,
+                )
             }
 
             Actions.CONNECT.name -> {
                 Log.d("PhotoDownloadService", "onStartCommand: CONNECT")
-                hasEnteredActiveState = true
                 acquireLocks()
-                dataTransferTool.serviceStateFlow.value = ServiceState.CONNECTING
+                synchronized(serviceLock) {
+                    if (downloadJob?.isActive != true && dataTransferTool.serviceStateFlow.value == ServiceState.IDLE) {
+                        hasEnteredActiveState = true
+                        dataTransferTool.serviceStateFlow.value = ServiceState.CONNECTING
+                    }
+                }
             }
 
             Actions.QUICK_DOWNLOAD.name -> {
                 Log.d("PhotoDownloadService", "onStartCommand: QUICK_DOWNLOAD")
-                hasEnteredActiveState = true
                 acquireLocks()
-                if (downloadJob?.isActive == true) {
-                    Log.d("PhotoDownloadService", "onStartCommand: QUICK_DOWNLOAD ignored, downloadJob already active")
-                    return START_STICKY
+                val alreadyActive = synchronized(serviceLock) {
+                    downloadJob?.isActive == true || dataTransferTool.serviceStateFlow.value != ServiceState.IDLE
+                }
+                if (alreadyActive) {
+                    Log.d("PhotoDownloadService", "onStartCommand: QUICK_DOWNLOAD ignored, session already active")
+                    return START_NOT_STICKY
                 }
                 val useCase = getKoin().getOrNull<DownloadPhotosUseCase>()
                 if (useCase != null) {
                     useCase.startBackgroundSync()
+                    if (dataTransferTool.serviceStateFlow.value != ServiceState.IDLE) {
+                        hasEnteredActiveState = true
+                    } else {
+                        stopSelf()
+                    }
                 } else {
                     dataTransferTool.widgetStateFlow.value = WidgetState.Error
                     stopSelf()
@@ -223,16 +245,25 @@ class PhotoDownloadService : Service(), KoinComponent {
 
             Actions.STOP.name -> {
                 continueDownload = false
-                if (downloadJob?.isActive == true) {
+                val isDownloading = synchronized(serviceLock) { downloadJob?.isActive == true }
+                if (isDownloading) {
+                    dataTransferTool.serviceStateFlow.value = ServiceState.STOPPING
                     dataTransferTool.widgetStateFlow.value = WidgetState.Stopping
                 } else {
-                    getKoin().getOrNull<DownloadPhotosUseCase>()?.cancelConnection()
-                    scope.launch { disconnect() }
+                    val useCase = getKoin().getOrNull<DownloadPhotosUseCase>()
+                    if (useCase != null) {
+                        useCase.cancelConnection()
+                        if (dataTransferTool.serviceStateFlow.value == ServiceState.IDLE) {
+                            stopSelf()
+                        }
+                    } else {
+                        scope.launch { disconnect(shutDownCamera = false) }
+                    }
                 }
             }
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -248,21 +279,49 @@ class PhotoDownloadService : Service(), KoinComponent {
         }
     }
 
-    private fun start(photosToDownload: List<PhotoFile>?) {
-        Log.d("PhotoDownloadService", "start: photosToDownload count = ${photosToDownload?.size}")
-        if (photosToDownload.isNullOrEmpty()) {
-            Log.e(this::class.java.simpleName, "Photos list is null!")
-            scope.launch { disconnect() }
-            return
-        }
+    private fun startDownloadIfNotRunning(
+        fallbackPhotos: List<PhotoFile>? = null,
+        disconnectIfEmpty: Boolean = false,
+    ) {
+        synchronized(serviceLock) {
+            if (downloadJob?.isActive == true) {
+                Log.d("PhotoDownloadService", "startDownloadIfNotRunning: ignored, downloadJob already active")
+                return
+            }
 
-        continueDownload = true
-        acquireLocks()
-        downloadJob?.cancel()
+            val inMemoryPhotos = dataTransferTool.consumePendingPhotos()
+            val photosToDownload = when {
+                inMemoryPhotos.isNotEmpty() -> inMemoryPhotos
+                !fallbackPhotos.isNullOrEmpty() -> fallbackPhotos
+                else -> emptyList()
+            }
 
-        downloadJob = scope.launch {
+            Log.d("PhotoDownloadService", "startDownloadIfNotRunning: photosToDownload count = ${photosToDownload.size}")
+            if (photosToDownload.isEmpty()) {
+                if (disconnectIfEmpty) {
+                    Log.e(this::class.java.simpleName, "Photos list is null or empty!")
+                    scope.launch { disconnect(shutDownCamera = false) }
+                }
+                return
+            }
+
+            continueDownload = true
+            hasEnteredActiveState = true
+            acquireLocks()
             dataTransferTool.serviceStateFlow.value = ServiceState.DOWNLOADING
-            downloadPhotos(photosToDownload)
+
+            downloadJob = scope.launch {
+                val thisJob = coroutineContext[Job]
+                try {
+                    downloadPhotos(photosToDownload, thisJob)
+                } finally {
+                    synchronized(serviceLock) {
+                        if (downloadJob === thisJob) {
+                            downloadJob = null
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -292,10 +351,14 @@ class PhotoDownloadService : Service(), KoinComponent {
         dataTransferTool.errorFlow.value = Event(error)
     }
 
-    private suspend fun downloadPhotos(photosToDownload: List<PhotoFile>) {
+    private suspend fun downloadPhotos(
+        photosToDownload: List<PhotoFile>,
+        currentJob: Job?,
+    ) {
         val sortedPhotos = photosToDownload.sortedWith(compareBy({ it.directory }, { it.name }))
         Log.d("PhotoDownloadService", "downloadPhotos: Beginning download of ${sortedPhotos.size} photos")
         var isError = false
+        var terminalError: DomainError? = null
         val completedPhotos = mutableListOf<PhotoFile>()
 
         for (index in sortedPhotos.indices) {
@@ -317,9 +380,10 @@ class PhotoDownloadService : Service(), KoinComponent {
             // Ensure we are bound (or reconnected) to the camera's Wi-Fi network before requesting the file
             ensureCameraWifiConnected()
 
-            // Refresh camera status (battery / thermal) periodically rather than before every photo
-            // to minimize HTTP connection churn on the camera's single-threaded server
-            if (index == 0 || index % 5 == 0) {
+            // Refresh camera status (battery / thermal) infrequently rather than before every photo
+            // to minimize HTTP connection churn on the camera's single-threaded server.
+            // Skip index 0 because fetchPhotosFromCamera() just queried camera status.
+            if (index > 0 && index % 10 == 0) {
                 val status = runCatching { repository.getCameraStatus().getOrNull() }.getOrNull()
                 if (status != null) {
                     dataTransferTool.cameraStatusFlow.value = status
@@ -341,7 +405,7 @@ class PhotoDownloadService : Service(), KoinComponent {
                     Log.d("PhotoDownloadService", "downloadPhotos: [${photo.name}] attempt $attempt/$maxRetries started")
                     repository.downloadMediaToStorage(photo).collect { result ->
                         if (!continueDownload) {
-                            throw CancellationException("Download stopped by user")
+                            throw StopRequestedException()
                         }
 
                         result.fold(
@@ -369,14 +433,22 @@ class PhotoDownloadService : Service(), KoinComponent {
                             }
                         )
                     }
-                } catch (_: CancellationException) {
-                    Log.d("PhotoDownloadService", "downloadPhotos: [${photo.name}] cancelled")
+                } catch (_: StopRequestedException) {
+                    Log.d("PhotoDownloadService", "downloadPhotos: [${photo.name}] stopped by user")
                     lastUri?.let { uri ->
                         if (lastProgress < 100) {
                             repository.deleteMedia(uri)
                         }
                     }
                     break
+                } catch (e: CancellationException) {
+                    Log.d("PhotoDownloadService", "downloadPhotos: [${photo.name}] coroutine cancelled")
+                    lastUri?.let { uri ->
+                        if (lastProgress < 100) {
+                            repository.deleteMedia(uri)
+                        }
+                    }
+                    throw e
                 }
 
                 if (photoDownloaded) {
@@ -397,15 +469,15 @@ class PhotoDownloadService : Service(), KoinComponent {
 
             if (!photoDownloaded && continueDownload) {
                 isError = true
+                terminalError = lastDomainError ?: DomainError.NetworkError
                 AppLogger.e(
                     tag = "PhotoDownloadService",
-                    message = "All $maxRetries attempts failed for ${photo.name}: $lastDomainError",
+                    message = "All $maxRetries attempts failed for ${photo.name}: $terminalError",
                     keys = mapOf(
                         "photo_name" to photo.name,
                         "photo_index" to "${index + 1}/${sortedPhotos.size}",
                     ),
                 )
-                handleError(lastDomainError ?: DomainError.NetworkError)
                 break
             }
         }
@@ -415,10 +487,28 @@ class PhotoDownloadService : Service(), KoinComponent {
             updateLatestDownloadedPhotos(sortedPhotos, completedPhotos)
         }
 
-        Log.d("PhotoDownloadService", "downloadPhotos: Shutting down camera (completed=${completedPhotos.size}, error=$isError)")
-        repository.shutDownCamera()
+        // Only power off the camera when all photos finished downloading or the user explicitly stopped.
+        // Never shut down the camera on a mid-download error so the user can retry immediately.
+        if (!isError) {
+            Log.d("PhotoDownloadService", "downloadPhotos: Shutting down camera (completed=${completedPhotos.size}, stoppedByUser=${!continueDownload})")
+            repository.shutDownCamera()
+        } else {
+            Log.w("PhotoDownloadService", "downloadPhotos: Skipping camera shutdown after error (completed=${completedPhotos.size}/${sortedPhotos.size})")
+        }
 
-        if (!isError || !continueDownload) {
+        // Clear active downloadJob reference BEFORE notifying use case / UI so a fast Retry
+        // never collides with this finishing job.
+        synchronized(serviceLock) {
+            if (downloadJob === currentJob) {
+                downloadJob = null
+            }
+        }
+
+        if (isError && continueDownload) {
+            dataTransferTool.serviceStateFlow.value = ServiceState.IDLE
+            handleError(terminalError ?: DomainError.NetworkError)
+            refreshWidget()
+        } else {
             dataTransferTool.widgetStateFlow.value = if (!continueDownload) {
                 WidgetState.Idle
             } else {
@@ -426,11 +516,16 @@ class PhotoDownloadService : Service(), KoinComponent {
             }
             refreshWidget()
             dataTransferTool.downloadFinishedFlow.value = Event(Unit)
+            dataTransferTool.serviceStateFlow.value = ServiceState.IDLE
         }
 
-        dataTransferTool.serviceStateFlow.value = ServiceState.IDLE
-        Log.d("PhotoDownloadService", "downloadPhotos: Finished, stopping service")
-        stopSelf()
+        val shouldStop = synchronized(serviceLock) {
+            downloadJob == null && dataTransferTool.serviceStateFlow.value == ServiceState.IDLE
+        }
+        if (shouldStop) {
+            Log.d("PhotoDownloadService", "downloadPhotos: Finished, stopping service")
+            stopSelf()
+        }
     }
 
     private suspend fun ensureCameraWifiConnected(forceReconnect: Boolean = false): Boolean {
@@ -501,11 +596,18 @@ class PhotoDownloadService : Service(), KoinComponent {
         }
     }
 
-    private suspend fun disconnect() {
-        repository.shutDownCamera()
+    private suspend fun disconnect(shutDownCamera: Boolean = true) {
+        if (shutDownCamera) {
+            repository.shutDownCamera()
+        }
         dataTransferTool.serviceStateFlow.value = ServiceState.IDLE
         refreshWidget()
-        stopSelf()
+        val shouldStop = synchronized(serviceLock) {
+            downloadJob == null && dataTransferTool.serviceStateFlow.value == ServiceState.IDLE
+        }
+        if (shouldStop) {
+            stopSelf()
+        }
     }
 
     private fun acquireLocks() {

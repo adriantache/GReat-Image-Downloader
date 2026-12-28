@@ -55,19 +55,37 @@ class DownloadPhotosUseCaseImpl(
 
     private val scope = CoroutineScope(dispatcher)
 
+    private val sessionLock = Any()
+
     private var photosToDownload: List<PhotoFile> = emptyList()
     private val downloadedPhotoUris = LinkedHashMap<String, PhotoDownloadInfo>()
     private var connectionJob: Job? = null
     private var fetchJob: Job? = null
     private var keepAliveJob: Job? = null
+    private var cleanupJob: Job? = null
     private var currentCameraStatus: CameraStatus? = null
     private var autoConnectRequested = false
+
+    @Volatile
+    private var sessionId: Long = 0L
+
+    @Volatile
+    private var isSessionActive = false
 
     @Volatile
     private var isBackgroundSync = false
 
     @Volatile
     private var isCancelling = false
+
+    private fun isActiveSession(): Boolean {
+        return isSessionActive ||
+            isCancelling ||
+            cleanupJob?.isActive == true ||
+            connectionJob?.isActive == true ||
+            fetchJob?.isActive == true ||
+            dataTransferTool.serviceStateFlow.value != ServiceState.IDLE
+    }
 
     init {
         scope.launch {
@@ -140,7 +158,8 @@ class DownloadPhotosUseCaseImpl(
                 }
                 dataTransferTool.widgetStateFlow.value = WidgetState.Connecting(stageText)
                 val wifiDetails = repository.getWifiDetails().getOrNull()?.toEntity() ?: WifiDetailsEntity()
-                if (state.value !is ConnectWifi) {
+                val currentUiState = state.value
+                if (currentUiState is Init || currentUiState is RequestPermissions || currentUiState is ChangeSettings) {
                     state.value = buildConnectWifiState(
                         wifiDetails = wifiDetails,
                         isHardTimeout = false,
@@ -151,6 +170,10 @@ class DownloadPhotosUseCaseImpl(
             }
 
             ServiceState.FETCHING -> {
+                if (fetchJob?.isActive == true || state.value is DownloadPhotos || state.value is States.SelectFolders || state.value is States.StoppingDownload) {
+                    Log.d("DownloadPhotosUseCase", "onServiceStateChanged: ignoring duplicate FETCHING (uiState=${state.value::class.simpleName})")
+                    return
+                }
                 Log.d("DownloadPhotosUseCase", "onServiceStateChanged: Service is FETCHING, starting fetchPhotosFromCamera")
                 dataTransferTool.widgetStateFlow.value = WidgetState.Checking
                 state.value = GetPhotos
@@ -159,7 +182,7 @@ class DownloadPhotosUseCaseImpl(
 
             ServiceState.DOWNLOADING -> Unit // Handled by imageFlow
             ServiceState.IDLE -> {
-                if (state.value is States.StoppingDownload) {
+                if (state.value is States.StoppingDownload && !isCancelling) {
                     onDownloadFinished()
                 }
             }
@@ -182,12 +205,16 @@ class DownloadPhotosUseCaseImpl(
                 "is_background_sync" to isBackgroundSync.toString(),
             ),
         )
-        connectionJob?.cancel()
-        connectionJob = null
-        fetchJob?.cancel()
-        fetchJob = null
-        stopKeepAlive()
-        isBackgroundSync = false
+        synchronized(sessionLock) {
+            sessionId++
+            connectionJob?.cancel()
+            connectionJob = null
+            fetchJob?.cancel()
+            fetchJob = null
+            stopKeepAlive()
+            isSessionActive = false
+            isBackgroundSync = false
+        }
         bleUtil?.disconnect()
         dataTransferTool.widgetStateFlow.value = WidgetState.Error
         dataTransferTool.serviceStateFlow.value = ServiceState.IDLE
@@ -206,11 +233,6 @@ class DownloadPhotosUseCaseImpl(
                     // For any error, we try to reconnect to the camera automatically on retry.
                     val wifiDetails = repository.getWifiDetails().getOrNull()?.toEntity() ?: WifiDetailsEntity()
                     if (wifiDetails.isValid) {
-                        state.value = buildConnectWifiState(
-                            wifiDetails = wifiDetails,
-                            isHardTimeout = false,
-                            isConnecting = true,
-                        )
                         startWifiConnection(wifiDetails)
                     } else {
                         connectToWifi()
@@ -220,13 +242,28 @@ class DownloadPhotosUseCaseImpl(
                     event.value = null
                     photosToDownload = emptyList()
                     downloadedPhotoUris.clear()
-                    scope.launch {
-                        repository.shutDownCamera()
-                        bleUtil?.disconnect()
-                        wifiUtil.cleanup()
-                        dataTransferTool.widgetStateFlow.value = WidgetState.Idle
-                        dataTransferTool.reset()
-                        connectToWifi()
+                    synchronized(sessionLock) {
+                        if (isCancelling) return@synchronized
+                        isCancelling = true
+                        sessionId++
+                        state.value = States.StoppingDownload
+                        cleanupJob = scope.launch {
+                            try {
+                                repository.shutDownCamera()
+                                bleUtil?.disconnect()
+                                wifiUtil.cleanup()
+                                dataTransferTool.widgetStateFlow.value = WidgetState.Idle
+                                dataTransferTool.reset()
+                            } finally {
+                                synchronized(sessionLock) {
+                                    isSessionActive = false
+                                    isBackgroundSync = false
+                                    isCancelling = false
+                                    cleanupJob = null
+                                }
+                                connectToWifi()
+                            }
+                        }
                     }
                 }
             )
@@ -234,70 +271,93 @@ class DownloadPhotosUseCaseImpl(
     }
 
     override fun triggerAutoConnect() {
-        val currentState = state.value
-        if (currentState is ConnectWifi) {
-            autoConnectRequested = false
-            state.value = currentState.copy(autoStartConnection = true, isConnecting = true)
-            currentState.onConnect()
-        } else {
-            autoConnectRequested = true
+        synchronized(sessionLock) {
+            if (isActiveSession()) {
+                AppLogger.w("DownloadPhotosUseCase", "triggerAutoConnect: ignored, session already active")
+                autoConnectRequested = false
+                return
+            }
+            val currentState = state.value
+            if (currentState is ConnectWifi) {
+                autoConnectRequested = false
+                val wifiDetails = repository.getWifiDetails().getOrNull()?.toEntity() ?: WifiDetailsEntity()
+                if (wifiDetails.isValid) {
+                    startWifiConnectionLocked(wifiDetails, autoStart = true)
+                }
+            } else if (currentState is Init || currentState is RequestPermissions || currentState is RequestWifiCredentials) {
+                autoConnectRequested = true
+            }
         }
     }
 
     override fun startBackgroundSync() {
-        if (dataTransferTool.serviceStateFlow.value != ServiceState.IDLE || isBackgroundSync) {
-            AppLogger.w("DownloadPhotosUseCase", "startBackgroundSync: ignored, already active (state=${dataTransferTool.serviceStateFlow.value}, isBackgroundSync=$isBackgroundSync)")
-            return
-        }
+        synchronized(sessionLock) {
+            if (isActiveSession() || isBackgroundSync) {
+                AppLogger.w("DownloadPhotosUseCase", "startBackgroundSync: ignored, already active (state=${dataTransferTool.serviceStateFlow.value}, isSessionActive=$isSessionActive, isBackgroundSync=$isBackgroundSync)")
+                return
+            }
 
-        val wifiDetails = repository.getWifiDetails().getOrNull()?.toEntity() ?: WifiDetailsEntity()
-        if (!wifiDetails.isValid || wifiUtil.isWifiDisabled) {
-            AppLogger.w("DownloadPhotosUseCase", "startBackgroundSync: invalid wifiDetails=${wifiDetails.isValid}, wifiDisabled=${wifiUtil.isWifiDisabled}")
-            dataTransferTool.widgetStateFlow.value = WidgetState.Error
-            dataTransferTool.serviceStateFlow.value = ServiceState.IDLE
-            return
-        }
+            val wifiDetails = repository.getWifiDetails().getOrNull()?.toEntity() ?: WifiDetailsEntity()
+            if (!wifiDetails.isValid || wifiUtil.isWifiDisabled) {
+                AppLogger.w("DownloadPhotosUseCase", "startBackgroundSync: invalid wifiDetails=${wifiDetails.isValid}, wifiDisabled=${wifiUtil.isWifiDisabled}")
+                dataTransferTool.widgetStateFlow.value = WidgetState.Error
+                dataTransferTool.serviceStateFlow.value = ServiceState.IDLE
+                return
+            }
 
-        AppLogger.d("DownloadPhotosUseCase", "startBackgroundSync: starting")
-        isBackgroundSync = true
-        startWifiConnection(wifiDetails)
+            AppLogger.d("DownloadPhotosUseCase", "startBackgroundSync: starting")
+            isBackgroundSync = true
+            startWifiConnectionLocked(wifiDetails)
+        }
     }
 
     override fun cancelConnection() {
-        if (isCancelling) return
-        val hasActiveWork = connectionJob?.isActive == true ||
-            fetchJob?.isActive == true ||
-            keepAliveJob?.isActive == true ||
-            state.value is GetPhotos ||
-            state.value is States.SelectFolders ||
-            (state.value as? ConnectWifi)?.isConnecting == true ||
-            dataTransferTool.serviceStateFlow.value != ServiceState.IDLE
-        if (!hasActiveWork) return
+        val shouldShutDownCamera: Boolean
+        synchronized(sessionLock) {
+            if (isCancelling) return
+            val hasActiveWork = isSessionActive ||
+                connectionJob?.isActive == true ||
+                fetchJob?.isActive == true ||
+                keepAliveJob?.isActive == true ||
+                state.value is GetPhotos ||
+                state.value is States.SelectFolders ||
+                (state.value as? ConnectWifi)?.isConnecting == true ||
+                dataTransferTool.serviceStateFlow.value != ServiceState.IDLE
+            if (!hasActiveWork) return
 
-        isCancelling = true
-        val shouldShutDownCamera = state.value is GetPhotos || state.value is States.SelectFolders
-        connectionJob?.cancel()
-        connectionJob = null
-        fetchJob?.cancel()
-        fetchJob = null
-        stopKeepAlive()
-        isBackgroundSync = false
-        photosToDownload = emptyList()
-        downloadedPhotoUris.clear()
+            isCancelling = true
+            sessionId++
+            shouldShutDownCamera = state.value is GetPhotos || state.value is States.SelectFolders
+            connectionJob?.cancel()
+            connectionJob = null
+            fetchJob?.cancel()
+            fetchJob = null
+            stopKeepAlive()
+            isBackgroundSync = false
+            photosToDownload = emptyList()
+            downloadedPhotoUris.clear()
+            if (shouldShutDownCamera) {
+                state.value = States.StoppingDownload
+            }
 
-        connectToWifi()
-
-        scope.launch {
-            try {
-                if (shouldShutDownCamera) {
-                    repository.shutDownCamera()
+            cleanupJob = scope.launch {
+                try {
+                    if (shouldShutDownCamera) {
+                        repository.shutDownCamera()
+                    }
+                    bleUtil?.disconnect()
+                    wifiUtil.cleanup()
+                    dataTransferTool.widgetStateFlow.value = WidgetState.Idle
+                    dataTransferTool.reset()
+                } finally {
+                    synchronized(sessionLock) {
+                        isSessionActive = false
+                        isBackgroundSync = false
+                        isCancelling = false
+                        cleanupJob = null
+                    }
+                    connectToWifi()
                 }
-                bleUtil?.disconnect()
-                wifiUtil.cleanup()
-                dataTransferTool.widgetStateFlow.value = WidgetState.Idle
-                dataTransferTool.reset()
-            } finally {
-                isCancelling = false
             }
         }
     }
@@ -307,10 +367,22 @@ class DownloadPhotosUseCaseImpl(
             "DownloadPhotosUseCase",
             "onInit: currentState=${state.value::class.simpleName}, serviceState=${dataTransferTool.serviceStateFlow.value}, isBackgroundSync=$isBackgroundSync",
         )
-        state.value = RequestPermissions(::onPermissionsGranted)
+        synchronized(sessionLock) {
+            if (isActiveSession()) {
+                AppLogger.w("DownloadPhotosUseCase", "onInit: preserving active session state (${state.value::class.simpleName})")
+                return
+            }
+            state.value = RequestPermissions(::onPermissionsGranted)
+        }
     }
 
     private fun onPermissionsGranted() {
+        synchronized(sessionLock) {
+            if (isActiveSession()) {
+                AppLogger.w("DownloadPhotosUseCase", "onPermissionsGranted: preserving active session state (${state.value::class.simpleName})")
+                return
+            }
+        }
         connectToWifi()
     }
 
@@ -319,8 +391,11 @@ class DownloadPhotosUseCaseImpl(
         val wifiDetails = repository.getWifiDetails().getOrNull()?.toEntity() ?: WifiDetailsEntity()
 
         if (!wifiDetails.isValid) {
-            connectionJob?.cancel()
-            connectionJob = null
+            synchronized(sessionLock) {
+                connectionJob?.cancel()
+                connectionJob = null
+                isSessionActive = false
+            }
             state.value = RequestWifiCredentials(
                 onWifiCredentialsInput = { onWifiCredentialsInput(it.toEntity()) },
                 onSuggestWifiName = { wifiUtil.suggestNetwork() },
@@ -334,15 +409,15 @@ class DownloadPhotosUseCaseImpl(
         val shouldAutoStart = autoConnectRequested && !isHardTimeout && !wifiUtil.isWifiDisabled
         autoConnectRequested = false
 
-        state.value = buildConnectWifiState(
-            wifiDetails = wifiDetails,
-            isHardTimeout = isHardTimeout,
-            autoStartConnection = shouldAutoStart,
-            isConnecting = shouldAutoStart,
-        )
-
         if (shouldAutoStart) {
-            startWifiConnection(wifiDetails)
+            startWifiConnection(wifiDetails, autoStart = true)
+        } else {
+            state.value = buildConnectWifiState(
+                wifiDetails = wifiDetails,
+                isHardTimeout = isHardTimeout,
+                autoStartConnection = false,
+                isConnecting = false,
+            )
         }
     }
 
@@ -377,40 +452,67 @@ class DownloadPhotosUseCaseImpl(
         )
     }
 
-    private fun startWifiConnection(wifiDetails: WifiDetailsEntity) {
-        AppLogger.setKey("is_background_sync", isBackgroundSync)
-        AppLogger.d("DownloadPhotosUseCase", "startWifiConnection: hasBssid=${!wifiDetails.bssid.isNullOrBlank()}, isBackgroundSync=$isBackgroundSync")
+    private fun startWifiConnection(
+        wifiDetails: WifiDetailsEntity,
+        autoStart: Boolean = false,
+    ) {
+        synchronized(sessionLock) {
+            if (isActiveSession()) {
+                AppLogger.w(
+                    "DownloadPhotosUseCase",
+                    "startWifiConnection: ignored, session already active (serviceState=${dataTransferTool.serviceStateFlow.value}, isSessionActive=$isSessionActive, isCancelling=$isCancelling)",
+                )
+                return
+            }
+            startWifiConnectionLocked(wifiDetails, autoStart)
+        }
+    }
+
+    private fun startWifiConnectionLocked(
+        wifiDetails: WifiDetailsEntity,
+        autoStart: Boolean = false,
+    ) {
+        isSessionActive = true
+        val mySessionId = ++sessionId
+        val startedAsBackground = isBackgroundSync
+
+        AppLogger.setKey("is_background_sync", startedAsBackground)
+        AppLogger.d("DownloadPhotosUseCase", "startWifiConnection: session=$mySessionId, hasBssid=${!wifiDetails.bssid.isNullOrBlank()}, isBackgroundSync=$startedAsBackground")
+
+        state.value = buildConnectWifiState(
+            wifiDetails = wifiDetails,
+            isHardTimeout = false,
+            autoStartConnection = autoStart,
+            isConnecting = true,
+            connectionStage = ConnectionStage.CONNECTING_BLE,
+        )
+        dataTransferTool.connectionStageFlow.value = ConnectionStage.CONNECTING_BLE
+        dataTransferTool.connectionAttemptFlow.value = 1
+        dataTransferTool.widgetStateFlow.value = WidgetState.Connecting("BT…")
+        dataTransferTool.serviceStateFlow.value = ServiceState.CONNECTING
+
+        // Start the foreground service once (before BLE wake-up) so WakeLock and WifiLock
+        // are held even if the user turns the phone screen off while Bluetooth is waking the camera.
+        // Background syncs are already started via PhotoDownloadService (QUICK_DOWNLOAD).
+        if (!startedAsBackground && !wifiDetails.ssid.isNullOrBlank() && !wifiDetails.password.isNullOrBlank()) {
+            event.value = Event(
+                Events.ConnectWithService(
+                    ssid = wifiDetails.ssid,
+                    password = wifiDetails.password,
+                    bssid = wifiDetails.bssid,
+                )
+            )
+        }
+
         connectionJob?.cancel()
         connectionJob = scope.launch {
-            state.value = buildConnectWifiState(
-                wifiDetails = wifiDetails,
-                isHardTimeout = false,
-                isConnecting = true,
-                connectionStage = ConnectionStage.CONNECTING_BLE,
-            )
-            dataTransferTool.connectionStageFlow.value = ConnectionStage.CONNECTING_BLE
-            dataTransferTool.connectionAttemptFlow.value = 1
-            dataTransferTool.widgetStateFlow.value = WidgetState.Connecting("BT…")
-            dataTransferTool.serviceStateFlow.value = ServiceState.CONNECTING
-
-            // Start the foreground service immediately (before BLE wake-up) so WakeLock and WifiLock
-            // are held even if the user turns the phone screen off while Bluetooth is waking the camera.
-            if (!wifiDetails.ssid.isNullOrBlank() && !wifiDetails.password.isNullOrBlank()) {
-                event.value = Event(
-                    Events.ConnectWithService(
-                        ssid = wifiDetails.ssid,
-                        password = wifiDetails.password,
-                        bssid = wifiDetails.bssid,
-                    )
-                )
-            }
-
             var isConnected = false
             var newBssid: String? = null
             val maxRetries = 5
 
             // Attempt to wake the camera and enable its Wi-Fi Access Point via BLE if paired
             val bleWifiDetails = bleUtil?.wakeAndEnableCameraWifi { stage ->
+                if (sessionId != mySessionId) return@wakeAndEnableCameraWifi
                 state.value = buildConnectWifiState(
                     wifiDetails = wifiDetails,
                     isHardTimeout = false,
@@ -426,14 +528,14 @@ class DownloadPhotosUseCaseImpl(
                 }
                 dataTransferTool.widgetStateFlow.value = WidgetState.Connecting(stageText)
             }
-            if (!isActive) return@launch
+            if (!isActive || sessionId != mySessionId) return@launch
 
             val targetSsid = bleWifiDetails?.ssid?.takeIf { it.isNotBlank() } ?: wifiDetails.ssid!!
             val targetPassword = bleWifiDetails?.password?.takeIf { it.isNotBlank() } ?: wifiDetails.password!!
             var currentBssid = wifiDetails.bssid?.takeIf { it.isNotBlank() }
 
             for (attempt in 1..maxRetries) {
-                if (!isActive) return@launch
+                if (!isActive || sessionId != mySessionId) return@launch
 
                 state.value = buildConnectWifiState(
                     wifiDetails = wifiDetails,
@@ -453,20 +555,13 @@ class DownloadPhotosUseCaseImpl(
                 // can bypass the interactive approval dialog when the screen is off.
                 val attemptBssid = if (attempt < maxRetries) currentBssid else null
 
-                // Notify Service/UI that we are attempting connection
-                event.value = Event(
-                    Events.ConnectWithService(
-                        ssid = targetSsid,
-                        password = targetPassword,
-                        bssid = attemptBssid,
-                    )
-                )
-
                 val (attemptIsConnected, attemptNewBssid) = wifiUtil.connectToWifi(
                     ssid = targetSsid,
                     password = targetPassword,
                     bssid = attemptBssid,
                 )
+
+                if (!isActive || sessionId != mySessionId) return@launch
 
                 if (!attemptNewBssid.isNullOrBlank()) {
                     currentBssid = attemptNewBssid
@@ -483,7 +578,7 @@ class DownloadPhotosUseCaseImpl(
                 if (attempt < maxRetries) delay(5.seconds)
             }
 
-            if (!isActive) return@launch
+            if (!isActive || sessionId != mySessionId) return@launch
 
             if (isConnected) {
                 // Wi-Fi handoff succeeded; release the BLE GATT link so the camera's 2.4 GHz radio isn't tied up during transfer
@@ -515,7 +610,11 @@ class DownloadPhotosUseCaseImpl(
                         "wifi_disabled" to wifiUtil.isWifiDisabled.toString(),
                     ),
                 )
-                isBackgroundSync = false
+                synchronized(sessionLock) {
+                    if (sessionId != mySessionId) return@launch
+                    isSessionActive = false
+                    isBackgroundSync = false
+                }
                 bleUtil?.disconnect()
                 wifiUtil.cleanup()
                 dataTransferTool.widgetStateFlow.value = WidgetState.Error
@@ -609,9 +708,11 @@ class DownloadPhotosUseCaseImpl(
     }
 
     private fun fetchPhotosFromCamera() {
+        val mySessionId = sessionId
         fetchJob?.cancel()
         fetchJob = scope.launch {
             currentCameraStatus = repository.getCameraStatus().getOrNull()
+            if (!isActive || sessionId != mySessionId) return@launch
             dataTransferTool.cameraStatusFlow.value = currentCameraStatus
 
             // If Android redacted the Wi-Fi BSSID, fall back to the MAC address reported by the camera API
@@ -626,7 +727,7 @@ class DownloadPhotosUseCaseImpl(
 
             Log.d("DownloadPhotosUseCase", "fetchPhotosFromCamera: Calling repository.getCameraPhotoList()")
             val result = repository.getCameraPhotoList()
-            if (!isActive) return@launch
+            if (!isActive || sessionId != mySessionId) return@launch
             Log.d("DownloadPhotosUseCase", "fetchPhotosFromCamera: Result isSuccess: ${result.isSuccess}")
             result.fold(
                 onSuccess = { photos ->
@@ -663,6 +764,8 @@ class DownloadPhotosUseCaseImpl(
                         filteredByType
                     }
 
+                    if (!isActive || sessionId != mySessionId) return@launch
+
                     if (photosToProcess.isEmpty()) {
                         onNoNewPhotosToDownload()
                         return@launch
@@ -675,13 +778,28 @@ class DownloadPhotosUseCaseImpl(
                             onFoldersSelect = { selectedFolders ->
                                 stopKeepAlive()
                                 if (selectedFolders.isEmpty()) {
-                                    scope.launch {
-                                        repository.shutDownCamera()
-                                        bleUtil?.disconnect()
-                                        wifiUtil.cleanup()
-                                        dataTransferTool.widgetStateFlow.value = WidgetState.Idle
-                                        dataTransferTool.reset()
-                                        connectToWifi()
+                                    synchronized(sessionLock) {
+                                        if (isCancelling) return@synchronized
+                                        isCancelling = true
+                                        sessionId++
+                                        state.value = States.StoppingDownload
+                                        cleanupJob = scope.launch {
+                                            try {
+                                                repository.shutDownCamera()
+                                                bleUtil?.disconnect()
+                                                wifiUtil.cleanup()
+                                                dataTransferTool.widgetStateFlow.value = WidgetState.Idle
+                                                dataTransferTool.reset()
+                                            } finally {
+                                                synchronized(sessionLock) {
+                                                    isSessionActive = false
+                                                    isBackgroundSync = false
+                                                    isCancelling = false
+                                                    cleanupJob = null
+                                                }
+                                                connectToWifi()
+                                            }
+                                        }
                                     }
                                 } else {
                                     downloadPhotos(photosToProcess.filter { it.directory in selectedFolders })
@@ -708,7 +826,6 @@ class DownloadPhotosUseCaseImpl(
 
     private suspend fun onNoNewPhotosToDownload() {
         stopKeepAlive()
-        isBackgroundSync = false
         photosToDownload = emptyList()
         downloadedPhotoUris.clear()
 
@@ -719,6 +836,11 @@ class DownloadPhotosUseCaseImpl(
 
         dataTransferTool.widgetStateFlow.value = WidgetState.Done(0)
         dataTransferTool.reset()
+
+        synchronized(sessionLock) {
+            isSessionActive = false
+            isBackgroundSync = false
+        }
 
         connectToWifi()
         event.value = Event(Events.NoNewPhotosToDownload)
@@ -749,7 +871,12 @@ class DownloadPhotosUseCaseImpl(
         dataTransferTool.widgetStateFlow.value = WidgetState.Downloading(0, sortedPhotos.size)
         dataTransferTool.serviceStateFlow.value = ServiceState.DOWNLOADING
 
-        event.value = Event(Events.DownloadPhotosWithService(sortedPhotos))
+        // During headless background syncs (widget/watch), PhotoDownloadService is already running
+        // and starts the download via serviceStateFlow. Emitting an Activity event would sit unconsumed
+        // and could fire a stale START intent later when the user opens MainActivity.
+        if (!isBackgroundSync) {
+            event.value = Event(Events.DownloadPhotosWithService(sortedPhotos))
+        }
     }
 
     private fun onDownloadPhotoInfo(info: PhotoDownloadInfo) {
@@ -775,15 +902,28 @@ class DownloadPhotosUseCaseImpl(
     }
 
     private fun onDownloadFinished() {
-        stopKeepAlive()
-        isBackgroundSync = false
-        val wasStopping = state.value is States.StoppingDownload
-        val numDownloaded = downloadedPhotoUris.values.count { it.downloadProgress == 100 }
-        val photosSnapshot = photosToDownload
-        val urisSnapshot = downloadedPhotoUris.toMap()
+        val wasStopping: Boolean
+        val numDownloaded: Int
+        val photosSnapshot: List<PhotoFile>
+        val urisSnapshot: Map<String, PhotoDownloadInfo>
 
-        photosToDownload = emptyList()
-        downloadedPhotoUris.clear()
+        synchronized(sessionLock) {
+            // Avoid handling duplicate finish triggers (e.g., downloadFinishedFlow + serviceState IDLE)
+            if (!isSessionActive && state.value is ConnectWifi && photosToDownload.isEmpty() && downloadedPhotoUris.isEmpty()) {
+                return
+            }
+            stopKeepAlive()
+            isSessionActive = false
+            isBackgroundSync = false
+            wasStopping = state.value is States.StoppingDownload
+            numDownloaded = downloadedPhotoUris.values.count { it.downloadProgress == 100 }
+            photosSnapshot = photosToDownload
+            urisSnapshot = downloadedPhotoUris.toMap()
+
+            photosToDownload = emptyList()
+            downloadedPhotoUris.clear()
+        }
+
         dataTransferTool.widgetStateFlow.value = if (wasStopping) {
             WidgetState.Idle
         } else {

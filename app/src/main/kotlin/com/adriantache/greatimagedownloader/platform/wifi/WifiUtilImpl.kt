@@ -31,6 +31,8 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
@@ -43,6 +45,10 @@ class WifiUtilImpl(
     private val wifiManager by lazy { context.getSystemService(Context.WIFI_SERVICE) as WifiManager }
     private val connectivityManager by lazy { context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager }
 
+    private val connectMutex = Mutex()
+    private val callbackLock = Any()
+
+    @Volatile
     private var networkCallback: NetworkCallback? = null
 
     @Volatile
@@ -61,7 +67,7 @@ class WifiUtilImpl(
         ssid: String,
         password: String,
         bssid: String?, // The new, optional BSSID for the "fast path"
-    ): Pair<Boolean, String?> { // Returns success status and the new BSSID if found
+    ): Pair<Boolean, String?> = connectMutex.withLock { // Returns success status and the new BSSID if found
         val cleanSsid = ssid.removeSurrounding("\"")
         targetCameraSsid = cleanSsid
 
@@ -70,7 +76,7 @@ class WifiUtilImpl(
                 ?: latestBssid
                 ?: bssid?.takeIf { isValidBssid(it) }
             AppLogger.d("WifiUtilImpl", "Already connected to $cleanSsid (hasBssid=${resolvedBssid != null})")
-            return Pair(true, resolvedBssid)
+            return@withLock Pair(true, resolvedBssid)
         }
 
         cleanup(clearTargetSsid = false)
@@ -88,7 +94,7 @@ class WifiUtilImpl(
             latestBssid = effectiveBssid
         }
 
-        return withTimeoutOrNull(15.seconds) { // Overall 15 second timeout
+        withTimeoutOrNull(15.seconds) { // Overall 15 second timeout
             val scanScope = CoroutineScope(dispatcher)
             val periodicScanJob = scanScope.launch {
                 // Keep feeding scan results to WifiNetworkFactory while waiting for the camera AP to boot when screen is off
@@ -125,6 +131,7 @@ class WifiUtilImpl(
                     val callback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         object : NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
                             override fun onAvailable(network: android.net.Network) {
+                                if (networkCallback !== this) return
                                 handleOnAvailable(network, null, cleanSsid, effectiveBssid, continuation)
                             }
 
@@ -132,20 +139,24 @@ class WifiUtilImpl(
                                 network: android.net.Network,
                                 networkCapabilities: NetworkCapabilities,
                             ) {
+                                if (networkCallback !== this) return
                                 handleOnAvailable(network, networkCapabilities, cleanSsid, effectiveBssid, continuation)
                             }
 
                             override fun onLost(network: android.net.Network) {
+                                if (networkCallback !== this) return
                                 handleOnLost(network)
                             }
 
                             override fun onUnavailable() {
+                                if (networkCallback !== this) return
                                 handleOnUnavailable(continuation)
                             }
                         }
                     } else {
                         object : NetworkCallback() {
                             override fun onAvailable(network: android.net.Network) {
+                                if (networkCallback !== this) return
                                 handleOnAvailable(network, null, cleanSsid, effectiveBssid, continuation)
                             }
 
@@ -153,23 +164,28 @@ class WifiUtilImpl(
                                 network: android.net.Network,
                                 networkCapabilities: NetworkCapabilities,
                             ) {
+                                if (networkCallback !== this) return
                                 handleOnAvailable(network, networkCapabilities, cleanSsid, effectiveBssid, continuation)
                             }
 
                             override fun onLost(network: android.net.Network) {
+                                if (networkCallback !== this) return
                                 handleOnLost(network)
                             }
 
                             override fun onUnavailable() {
+                                if (networkCallback !== this) return
                                 handleOnUnavailable(continuation)
                             }
                         }
                     }
 
-                    networkCallback = callback
+                    synchronized(callbackLock) {
+                        networkCallback = callback
+                    }
 
                     continuation.invokeOnCancellation {
-                        cleanup(clearTargetSsid = false)
+                        cleanupCallbackIfCurrent(callback)
                     }
 
                     connectivityManager.requestNetwork(request, callback, 15_000)
@@ -311,7 +327,12 @@ class WifiUtilImpl(
 
             val wifiInfo = caps.transportInfo as? WifiInfo
             val ssid = wifiInfo?.ssid?.removeSurrounding("\"")
-            ssid == expectedSsid || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            val isKnownSsid = !ssid.isNullOrBlank() && ssid != "<unknown ssid>"
+            if (isKnownSsid) {
+                ssid == expectedSsid
+            } else {
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            }
         }
 
         if (wifiNetwork != null) {
@@ -325,14 +346,34 @@ class WifiUtilImpl(
         cleanup(clearTargetSsid = true)
     }
 
-    private fun cleanup(clearTargetSsid: Boolean) {
-        networkCallback?.let {
-            runCatching { connectivityManager.unregisterNetworkCallback(it) }
+    private fun cleanupCallbackIfCurrent(callback: NetworkCallback) {
+        val shouldUnregister = synchronized(callbackLock) {
+            if (networkCallback === callback) {
+                networkCallback = null
+                connectedCameraNetwork = null
+                true
+            } else {
+                false
+            }
         }
-        networkCallback = null
-        connectedCameraNetwork = null
-        if (clearTargetSsid) {
-            targetCameraSsid = null
+        if (shouldUnregister) {
+            runCatching { connectivityManager.unregisterNetworkCallback(callback) }
+            connectivityManager.bindProcessToNetwork(null)
+        }
+    }
+
+    private fun cleanup(clearTargetSsid: Boolean) {
+        val previousCallback = synchronized(callbackLock) {
+            val cb = networkCallback
+            networkCallback = null
+            connectedCameraNetwork = null
+            if (clearTargetSsid) {
+                targetCameraSsid = null
+            }
+            cb
+        }
+        previousCallback?.let {
+            runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
 
         connectivityManager.bindProcessToNetwork(null)

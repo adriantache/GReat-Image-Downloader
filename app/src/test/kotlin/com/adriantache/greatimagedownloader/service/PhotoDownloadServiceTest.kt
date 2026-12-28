@@ -491,6 +491,136 @@ class PhotoDownloadServiceTest {
     }
 
     @Test
+    fun `download failure does not shut down camera so retry can resume`() {
+        val mockRepo = mockk<Repository>(relaxed = true)
+        val partialInfo = PhotoDownloadInfo("photo1.jpg", "content://media/1", 50, Kbps(500.0))
+        val error = DomainException(DomainError.StorageFull)
+
+        every { mockRepo.downloadMediaToStorage(any()) } returns flow {
+            emit(Result.success(partialInfo))
+            emit(Result.failure(error))
+        }
+
+        stopKoin()
+        startKoin {
+            modules(
+                module {
+                    single<Repository> { mockRepo }
+                    single { dataTransferTool }
+                    single<WifiUtil> { fakeWifiUtil }
+                }
+            )
+        }
+
+        val service = serviceController.create().get()
+        val photos = arrayListOf(PhotoFileItem("100RICOH", "photo1.jpg"))
+        val intent = Intent(context, PhotoDownloadService::class.java).apply {
+            action = PhotoDownloadService.Actions.START.name
+            putParcelableArrayListExtra(PhotoDownloadService.PHOTOS_LIST_EXTRA, photos)
+        }
+
+        service.onStartCommand(intent, 0, 1)
+        Thread.sleep(250)
+
+        assertThat(dataTransferTool.errorFlow.value?.value).isEqualTo(DomainError.StorageFull)
+        io.mockk.coVerify(exactly = 0) { mockRepo.shutDownCamera() }
+    }
+
+    @Test
+    fun `duplicate START intent while download is active is ignored and does not shut down camera prematurely`() {
+        val mockRepo = mockk<Repository>(relaxed = true)
+        val startedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val photoInfo1 = PhotoDownloadInfo("photo1.jpg", "content://media/1", 100, Kbps(500.0))
+        val photoInfo2 = PhotoDownloadInfo("photo2.jpg", "content://media/2", 100, Kbps(500.0))
+
+        coEvery { mockRepo.shutDownCamera() } returns Result.success(Unit)
+        every { mockRepo.downloadMediaToStorage(any()) } answers {
+            val photo = firstArg<PhotoFile>()
+            startedCount.incrementAndGet()
+            flow {
+                kotlinx.coroutines.delay(150)
+                emit(Result.success(if (photo.name == "photo1.jpg") photoInfo1 else photoInfo2))
+            }
+        }
+
+        stopKoin()
+        startKoin {
+            modules(
+                module {
+                    single<Repository> { mockRepo }
+                    single { dataTransferTool }
+                    single<WifiUtil> { fakeWifiUtil }
+                }
+            )
+        }
+
+        val service = serviceController.create().get()
+        val photos = arrayListOf(
+            PhotoFileItem("100RICOH", "photo1.jpg"),
+            PhotoFileItem("100RICOH", "photo2.jpg"),
+        )
+        val startIntentWithExtras = Intent(context, PhotoDownloadService::class.java).apply {
+            action = PhotoDownloadService.Actions.START.name
+            putParcelableArrayListExtra(PhotoDownloadService.PHOTOS_LIST_EXTRA, photos)
+        }
+        val startIntentEmpty = Intent(context, PhotoDownloadService::class.java).apply {
+            action = PhotoDownloadService.Actions.START.name
+        }
+
+        // First START starts downloading 2 photos
+        service.onStartCommand(startIntentWithExtras, 0, 1)
+        Thread.sleep(50)
+        // Duplicate START (both with extras and without extras as in >200-photo race) must be ignored
+        service.onStartCommand(startIntentWithExtras, 0, 2)
+        service.onStartCommand(startIntentEmpty, 0, 3)
+
+        Thread.sleep(500)
+
+        assertThat(startedCount.get()).isEqualTo(2)
+        io.mockk.coVerify(exactly = 1) { mockRepo.shutDownCamera() }
+        assertThat(dataTransferTool.downloadFinishedFlow.value?.value).isEqualTo(Unit)
+    }
+
+    @Test
+    fun `delayed CONNECT action during FETCHING or DOWNLOADING does not regress serviceStateFlow`() {
+        val service = serviceController.create().get()
+        dataTransferTool.serviceStateFlow.value = ServiceState.FETCHING
+
+        val connectIntent = Intent(context, PhotoDownloadService::class.java).apply {
+            action = PhotoDownloadService.Actions.CONNECT.name
+        }
+        service.onStartCommand(connectIntent, 0, 1)
+
+        assertThat(dataTransferTool.serviceStateFlow.value).isEqualTo(ServiceState.FETCHING)
+    }
+
+    @Test
+    fun `QUICK_DOWNLOAD action is ignored while session is already active`() {
+        val mockUseCase = mockk<DownloadPhotosUseCase>(relaxed = true)
+        stopKoin()
+        startKoin {
+            modules(
+                module {
+                    single<Repository> { repository }
+                    single { dataTransferTool }
+                    single<WifiUtil> { fakeWifiUtil }
+                    single<DownloadPhotosUseCase> { mockUseCase }
+                }
+            )
+        }
+
+        val service = serviceController.create().get()
+        dataTransferTool.serviceStateFlow.value = ServiceState.DOWNLOADING
+
+        val intent = Intent(context, PhotoDownloadService::class.java).apply {
+            action = PhotoDownloadService.Actions.QUICK_DOWNLOAD.name
+        }
+        service.onStartCommand(intent, 0, 1)
+
+        verify(exactly = 0) { mockUseCase.startBackgroundSync() }
+    }
+
+    @Test
     fun `destroying service cleans up resources`() {
         serviceController.create().get()
         serviceController.destroy()

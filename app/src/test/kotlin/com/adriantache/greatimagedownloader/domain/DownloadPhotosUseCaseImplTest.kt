@@ -815,6 +815,98 @@ class DownloadPhotosUseCaseImplTest {
         advanceUntilIdle()
     }
 
+    @Test
+    fun `overlapping startBackgroundSync and triggerAutoConnect cannot start parallel sessions`() = runTest {
+        repository.wifiDetails = WifiDetails("SSID", "PASSWORD", "BSSID")
+        wifiUtil.connectResult = Pair(false, null)
+
+        // Start a background sync
+        useCase.startBackgroundSync()
+        advanceTimeBy(1000)
+
+        assertThat(dataTransferTool.serviceStateFlow.value).isEqualTo(ServiceState.CONNECTING)
+        assertThat(wifiUtil.connectCalledCount).isEqualTo(1)
+
+        // Attempt overlapping triggers from widget/watch/app
+        useCase.startBackgroundSync()
+        useCase.triggerAutoConnect()
+        (useCase.state.value as? States.ConnectWifi)?.onConnect()
+        advanceTimeBy(1000)
+
+        // Still only 1 active connection attempt (no parallel session launched)
+        assertThat(wifiUtil.connectCalledCount).isEqualTo(1)
+
+        useCase.cancelConnection()
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun `startBackgroundSync transitions serviceStateFlow synchronously and does not emit stale Activity DownloadPhotosWithService event`() = runTest {
+        repository.wifiDetails = WifiDetails("SSID", "PASSWORD", "BSSID")
+        wifiUtil.connectResult = Pair(true, "BSSID")
+        repository.cameraPhotoListResult = Result.success(
+            listOf(PhotoFile("100RICOH", "R0001001.JPG"))
+        )
+
+        // Synchronously sets CONNECTING before coroutine runs (prevents service IDLE stopSelf race)
+        useCase.startBackgroundSync()
+        assertThat(dataTransferTool.serviceStateFlow.value).isEqualTo(ServiceState.CONNECTING)
+
+        advanceUntilIdle()
+
+        assertThat(dataTransferTool.serviceStateFlow.value).isEqualTo(ServiceState.DOWNLOADING)
+        assertThat(dataTransferTool.pendingPhotosToDownload).hasSize(1)
+        assertThat(useCase.event.value).isNull()
+    }
+
+    @Test
+    fun `triggerAutoConnect during active download does not auto-restart after download finishes`() = runTest {
+        repository.wifiDetails = WifiDetails("SSID", "PASSWORD", "BSSID")
+        wifiUtil.connectResult = Pair(true, "BSSID")
+        repository.cameraPhotoListResult = Result.success(
+            listOf(PhotoFile("100RICOH", "R0001001.JPG"))
+        )
+
+        useCase.startBackgroundSync()
+        advanceUntilIdle()
+        assertThat(dataTransferTool.serviceStateFlow.value).isEqualTo(ServiceState.DOWNLOADING)
+        assertThat(wifiUtil.connectCalledCount).isEqualTo(1)
+
+        // User triggers auto-connect while download is active -> must be ignored
+        useCase.triggerAutoConnect()
+
+        // Download finishes
+        dataTransferTool.imageFlow.value = PhotoDownloadInfo("R0001001.JPG", "content://media/1", 100, Kbps(500.0))
+        advanceUntilIdle()
+        dataTransferTool.downloadFinishedFlow.value = Event(Unit)
+        advanceUntilIdle()
+
+        // Should stay idle at ConnectWifi without automatically starting a second session
+        assertThat(wifiUtil.connectCalledCount).isEqualTo(1)
+        assertThat((useCase.state.value as States.ConnectWifi).isConnecting).isFalse
+    }
+
+    @Test
+    fun `late CONNECTING service state does not overwrite active DownloadPhotos UI state`() = runTest {
+        repository.wifiDetails = WifiDetails("SSID", "PASSWORD", "BSSID")
+        wifiUtil.connectResult = Pair(true, "BSSID")
+        repository.cameraPhotoListResult = Result.success(
+            listOf(PhotoFile("100RICOH", "R0001001.JPG"))
+        )
+
+        useCase.startBackgroundSync()
+        advanceUntilIdle()
+        dataTransferTool.emitImageProgress(PhotoDownloadInfo("R0001001.JPG", "content://media/1", 50, Kbps(500.0)))
+        advanceUntilIdle()
+        assertThat(useCase.state.value).isInstanceOf(States.DownloadPhotos::class.java)
+
+        // Simulate stale CONNECTING emission
+        dataTransferTool.serviceStateFlow.value = ServiceState.CONNECTING
+        advanceUntilIdle()
+
+        assertThat(useCase.state.value).isInstanceOf(States.DownloadPhotos::class.java)
+    }
+
     private fun openSettings() {
         val method = useCase.javaClass.getDeclaredMethod("openSettings")
         method.isAccessible = true

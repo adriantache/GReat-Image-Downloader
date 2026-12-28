@@ -31,9 +31,12 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -67,6 +70,7 @@ class BleUtilImpl(
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val bleMutex = Mutex()
 
     @Volatile
     private var activeGatt: BluetoothGatt? = null
@@ -74,63 +78,65 @@ class BleUtilImpl(
     override suspend fun wakeAndEnableCameraWifi(
         onProgress: (ConnectionStage) -> Unit,
     ): WifiDetails? = withContext(dispatcher) {
-        if (!hasBluetoothConnectPermission()) return@withContext null
+        bleMutex.withLock {
+            if (!hasBluetoothConnectPermission()) return@withLock null
 
-        val adapter: BluetoothAdapter = bluetoothManager?.adapter ?: return@withContext null
-        if (!adapter.isEnabled) return@withContext null
+            val adapter: BluetoothAdapter = bluetoothManager?.adapter ?: return@withLock null
+            if (!adapter.isEnabled) return@withLock null
 
-        disconnect()
-        onProgress(ConnectionStage.CONNECTING_BLE)
+            disconnect()
+            onProgress(ConnectionStage.CONNECTING_BLE)
 
-        val bondedCandidates = runCatching {
-            adapter.bondedDevices?.filter { isLikelyRicohBleDevice(it.name) }.orEmpty()
-        }.getOrDefault(emptyList())
+            val bondedCandidates = runCatching {
+                adapter.bondedDevices?.filter { isLikelyRicohBleDevice(it.name) }.orEmpty()
+            }.getOrDefault(emptyList())
 
-        var details: WifiDetails? = null
+            var details: WifiDetails? = null
 
-        // Retry loop: when waking a camera from standby, the camera typically reboots its BLE stack
-        // during power-on (disconnecting with status 147), so we allow up to 3 connection attempts.
-        val maxConnectionAttempts = 3
-        connectionLoop@ for (attempt in 1..maxConnectionAttempts) {
-            for (bonded in bondedCandidates) {
-                Log.d(TAG, "Connecting to bonded camera ${bonded.name} (${bonded.address}) [attempt $attempt/$maxConnectionAttempts]")
-                details = withTimeoutOrNull(10.seconds) {
-                    connectAndEnableAp(bonded, onProgress)
+            // Retry loop: when waking a camera from standby, the camera typically reboots its BLE stack
+            // during power-on (disconnecting with status 147), so we allow up to 3 connection attempts.
+            val maxConnectionAttempts = 3
+            connectionLoop@ for (attempt in 1..maxConnectionAttempts) {
+                for (bonded in bondedCandidates) {
+                    Log.d(TAG, "Connecting to bonded camera ${bonded.name} (${bonded.address}) [attempt $attempt/$maxConnectionAttempts]")
+                    details = withTimeoutOrNull(10.seconds) {
+                        connectAndEnableAp(bonded, onProgress)
+                    }
+                    if (details != null || activeGatt != null) {
+                        break@connectionLoop
+                    }
                 }
-                if (details != null || activeGatt != null) {
-                    break@connectionLoop
+
+                if (attempt < maxConnectionAttempts && bondedCandidates.isNotEmpty()) {
+                    Log.d(TAG, "Camera may be waking/booting. Waiting 2000ms before reconnecting...")
+                    delay(2000.milliseconds)
+                }
+            }
+
+            if (details == null && activeGatt == null) {
+                Log.d(TAG, "No bonded connection established, starting active BLE scan...")
+                val scannedDevice = scanForRicohBleDevice(
+                    adapter = adapter,
+                    bondedAddresses = bondedCandidates.mapNotNull { it.address }.toSet(),
+                )
+                if (scannedDevice != null) {
+                    Log.d(TAG, "Scanned Ricoh camera found: ${scannedDevice.name} (${scannedDevice.address})")
+                    details = withTimeoutOrNull(10.seconds) {
+                        connectAndEnableAp(scannedDevice, onProgress)
+                    }
                 }
             }
 
-            if (attempt < maxConnectionAttempts && bondedCandidates.isNotEmpty()) {
-                Log.d(TAG, "Camera may be waking/booting. Waiting 2000ms before reconnecting...")
-                delay(2000.milliseconds)
+            // Give the camera Wi-Fi AP 2.5 seconds to boot and broadcast beacons
+            // while holding the BLE GATT link open so the camera does not abort Wi-Fi startup.
+            if (details != null || activeGatt != null) {
+                Log.d(TAG, "Waiting 2500ms for camera Wi-Fi AP beacons to start broadcasting...")
+                onProgress(ConnectionStage.JOINING_WIFI)
+                delay(2500.milliseconds)
             }
-        }
 
-        if (details == null && activeGatt == null) {
-            Log.d(TAG, "No bonded connection established, starting active BLE scan...")
-            val scannedDevice = scanForRicohBleDevice(
-                adapter = adapter,
-                bondedAddresses = bondedCandidates.mapNotNull { it.address }.toSet(),
-            )
-            if (scannedDevice != null) {
-                Log.d(TAG, "Scanned Ricoh camera found: ${scannedDevice.name} (${scannedDevice.address})")
-                details = withTimeoutOrNull(10.seconds) {
-                    connectAndEnableAp(scannedDevice, onProgress)
-                }
-            }
+            details
         }
-
-        // Give the camera Wi-Fi AP 2.5 seconds to boot and broadcast beacons
-        // while holding the BLE GATT link open so the camera does not abort Wi-Fi startup.
-        if (details != null || activeGatt != null) {
-            Log.d(TAG, "Waiting 2500ms for camera Wi-Fi AP beacons to start broadcasting...")
-            onProgress(ConnectionStage.JOINING_WIFI)
-            delay(2500.milliseconds)
-        }
-
-        details
     }
 
     override fun disconnect() {
@@ -271,21 +277,41 @@ class BleUtilImpl(
             var netTypeWriteRetries = 0
             var apModeActivated = false
 
+            val queueLock = Any()
             val operationQueue = ArrayDeque<GattAction>()
             var watchdogRunnable: Runnable? = null
+            var delayRunnable: Runnable? = null
+            val isClosed = AtomicBoolean(false)
             var processNextFn: ((BluetoothGatt) -> Unit)? = null
 
-            fun cancelWatchdog() {
-                watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
-                watchdogRunnable = null
+            fun cancelPendingRunnables() {
+                synchronized(queueLock) {
+                    watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+                    watchdogRunnable = null
+                    delayRunnable?.let { mainHandler.removeCallbacks(it) }
+                    delayRunnable = null
+                }
             }
 
             fun scheduleWatchdog(gatt: BluetoothGatt) {
-                cancelWatchdog()
-                watchdogRunnable = Runnable {
-                    Log.w(TAG, "GATT action timed out after 3000ms. Advancing queue.")
-                    processNextFn?.invoke(gatt)
-                }.also { mainHandler.postDelayed(it, 3000L) }
+                synchronized(queueLock) {
+                    watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+                    watchdogRunnable = Runnable {
+                        if (isClosed.get()) return@Runnable
+                        Log.w(TAG, "GATT action timed out after 3000ms. Advancing queue.")
+                        processNextFn?.invoke(gatt)
+                    }.also { mainHandler.postDelayed(it, 3000L) }
+                }
+            }
+
+            fun scheduleDelay(gatt: BluetoothGatt, delayMs: Long) {
+                synchronized(queueLock) {
+                    delayRunnable?.let { mainHandler.removeCallbacks(it) }
+                    delayRunnable = Runnable {
+                        if (isClosed.get()) return@Runnable
+                        processNextFn?.invoke(gatt)
+                    }.also { mainHandler.postDelayed(it, delayMs) }
+                }
             }
 
             fun buildWifiDetails(): WifiDetails? {
@@ -299,8 +325,9 @@ class BleUtilImpl(
             }
 
             fun processNext(gatt: BluetoothGatt) {
-                cancelWatchdog()
-                val next = operationQueue.removeFirstOrNull()
+                if (isClosed.get()) return
+                cancelPendingRunnables()
+                val next = synchronized(queueLock) { operationQueue.removeFirstOrNull() }
                 if (next == null) {
                     if (apModeActivated) {
                         activeGatt = gatt
@@ -309,6 +336,7 @@ class BleUtilImpl(
                             continuation.resume(buildWifiDetails())
                         }
                     } else {
+                        isClosed.set(true)
                         Log.d(TAG, "GATT queue completed but AP mode was not active (camera waking up or setup incomplete). Closing session to allow reconnect.")
                         runCatching { gatt.disconnect() }
                         runCatching { gatt.close() }
@@ -321,7 +349,7 @@ class BleUtilImpl(
 
                 when (next) {
                     is GattAction.Delay -> {
-                        mainHandler.postDelayed({ processNext(gatt) }, next.delayMs)
+                        scheduleDelay(gatt, next.delayMs)
                     }
 
                     is GattAction.EnableNotification -> {
@@ -377,7 +405,7 @@ class BleUtilImpl(
                         if (!started) {
                             processNext(gatt)
                         } else if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) {
-                            mainHandler.postDelayed({ processNext(gatt) }, 100L)
+                            scheduleDelay(gatt, 100L)
                         } else {
                             scheduleWatchdog(gatt)
                         }
@@ -390,11 +418,13 @@ class BleUtilImpl(
                 override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                     Log.d(TAG, "GATT onConnectionStateChange status=$status newState=$newState")
                     if (newState == BluetoothProfile.STATE_CONNECTED) {
+                        if (isClosed.get()) return
                         Log.d(TAG, "Connected to GATT server, discovering services...")
                         onProgress(ConnectionStage.CAMERA_CONNECTED)
                         gatt.discoverServices()
                     } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                        cancelWatchdog()
+                        isClosed.set(true)
+                        cancelPendingRunnables()
                         Log.d(TAG, "Disconnected from GATT server (status=$status, apModeActivated=$apModeActivated)")
                         if (activeGatt === gatt) {
                             activeGatt = null
@@ -408,7 +438,10 @@ class BleUtilImpl(
 
                 override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
                     Log.d(TAG, "onServicesDiscovered status=$status")
+                    if (isClosed.get()) return
                     if (status != BluetoothGatt.GATT_SUCCESS) {
+                        isClosed.set(true)
+                        cancelPendingRunnables()
                         runCatching { gatt.disconnect() }
                         runCatching { gatt.close() }
                         if (continuation.isActive) {
@@ -420,36 +453,38 @@ class BleUtilImpl(
                     val cameraService = gatt.getService(CAMERA_SERVICE_UUID)
                     val wlanService = gatt.getService(WLAN_SERVICE_UUID)
 
-                    if (wlanService == null) {
-                        // Camera is in sleep / standby mode: WLAN service is not running yet.
-                        // Send Power = 1 to wake the camera SoC and boot the system.
-                        val powerChar = cameraService?.getCharacteristic(CAMERA_POWER_CHAR_UUID)
-                        if (powerChar != null) {
-                            Log.d(TAG, "Camera is asleep (no WLAN service). Sending POWER_ON to wake up...")
-                            onProgress(ConnectionStage.CAMERA_CONNECTED)
-                            operationQueue.add(GattAction.Write(powerChar, byteArrayOf(POWER_ON)))
+                    synchronized(queueLock) {
+                        if (wlanService == null) {
+                            // Camera is in sleep / standby mode: WLAN service is not running yet.
+                            // Send Power = 1 to wake the camera SoC and boot the system.
+                            val powerChar = cameraService?.getCharacteristic(CAMERA_POWER_CHAR_UUID)
+                            if (powerChar != null) {
+                                Log.d(TAG, "Camera is asleep (no WLAN service). Sending POWER_ON to wake up...")
+                                onProgress(ConnectionStage.CAMERA_CONNECTED)
+                                operationQueue.add(GattAction.Write(powerChar, byteArrayOf(POWER_ON)))
+                            } else {
+                                Log.w(TAG, "Camera power characteristic not found in standby mode.")
+                            }
                         } else {
-                            Log.w(TAG, "Camera power characteristic not found in standby mode.")
-                        }
-                    } else {
-                        // Camera is booted and active: WLAN service is available!
-                        onProgress(ConnectionStage.STARTING_WIFI)
+                            // Camera is booted and active: WLAN service is available!
+                            onProgress(ConnectionStage.STARTING_WIFI)
 
-                        // 1. Read SSID and Passphrase
-                        val ssidChar = wlanService.getCharacteristic(WLAN_SSID_CHAR_UUID)
-                        val passChar = wlanService.getCharacteristic(WLAN_PASSPHRASE_CHAR_UUID)
-                        if (ssidChar != null) operationQueue.add(GattAction.Read(ssidChar))
-                        if (passChar != null) operationQueue.add(GattAction.Read(passChar))
+                            // 1. Read SSID and Passphrase
+                            val ssidChar = wlanService.getCharacteristic(WLAN_SSID_CHAR_UUID)
+                            val passChar = wlanService.getCharacteristic(WLAN_PASSPHRASE_CHAR_UUID)
+                            if (ssidChar != null) operationQueue.add(GattAction.Read(ssidChar))
+                            if (passChar != null) operationQueue.add(GattAction.Read(passChar))
 
-                        // 2. Poll Operation Mode until camera leaves BLE_STARTUP / POWER_OFF_TRANSFER
-                        val opModeChar = cameraService?.getCharacteristic(OPERATION_MODE_CHAR_UUID)
-                        if (opModeChar != null) {
-                            operationQueue.add(GattAction.Delay(300L))
-                            operationQueue.add(GattAction.Read(opModeChar))
-                        } else {
-                            val netTypeChar = wlanService.getCharacteristic(WLAN_NETWORK_TYPE_CHAR_UUID)
-                            if (netTypeChar != null) {
-                                operationQueue.add(GattAction.Write(netTypeChar, byteArrayOf(NETWORK_TYPE_AP)))
+                            // 2. Poll Operation Mode until camera leaves BLE_STARTUP / POWER_OFF_TRANSFER
+                            val opModeChar = cameraService?.getCharacteristic(OPERATION_MODE_CHAR_UUID)
+                            if (opModeChar != null) {
+                                operationQueue.add(GattAction.Delay(300L))
+                                operationQueue.add(GattAction.Read(opModeChar))
+                            } else {
+                                val netTypeChar = wlanService.getCharacteristic(WLAN_NETWORK_TYPE_CHAR_UUID)
+                                if (netTypeChar != null) {
+                                    operationQueue.add(GattAction.Write(netTypeChar, byteArrayOf(NETWORK_TYPE_AP)))
+                                }
                             }
                         }
                     }
@@ -490,6 +525,7 @@ class BleUtilImpl(
                     value: ByteArray,
                     status: Int,
                 ) {
+                    if (isClosed.get()) return
                     if (status == BluetoothGatt.GATT_SUCCESS) {
                         when (uuid) {
                             WLAN_SSID_CHAR_UUID -> {
@@ -507,27 +543,29 @@ class BleUtilImpl(
                                 Log.d(TAG, "Read Operation Mode from camera BLE: 0x%02X".format(mode))
 
                                 val opModeChar = gatt.getService(CAMERA_SERVICE_UUID)?.getCharacteristic(OPERATION_MODE_CHAR_UUID)
-                                if (mode == OPERATION_MODE_POWER_OFF_TRANSFER.toInt() && !playbackModeRequested && opModeChar != null) {
-                                    playbackModeRequested = true
-                                    Log.d(TAG, "Camera is in PowerOffTransfer (0x04); requesting Playback mode (0x01)...")
-                                    operationQueue.addFirst(GattAction.Read(opModeChar))
-                                    operationQueue.addFirst(GattAction.Delay(300L))
-                                    operationQueue.addFirst(GattAction.Write(opModeChar, byteArrayOf(OPERATION_MODE_PLAYBACK)))
-                                } else {
-                                    val isStandby = mode == OPERATION_MODE_BLE_STARTUP.toInt() ||
-                                        mode == OPERATION_MODE_POWER_OFF_TRANSFER.toInt()
-
-                                    if (isStandby && opModePollRetries < 10 && opModeChar != null) {
-                                        opModePollRetries++
-                                        Log.d(TAG, "Camera is still in standby/boot mode (0x%02X). Waiting and retrying poll $opModePollRetries/10...".format(mode))
+                                synchronized(queueLock) {
+                                    if (mode == OPERATION_MODE_POWER_OFF_TRANSFER.toInt() && !playbackModeRequested && opModeChar != null) {
+                                        playbackModeRequested = true
+                                        Log.d(TAG, "Camera is in PowerOffTransfer (0x04); requesting Playback mode (0x01)...")
                                         operationQueue.addFirst(GattAction.Read(opModeChar))
-                                        operationQueue.addFirst(GattAction.Delay(500L))
+                                        operationQueue.addFirst(GattAction.Delay(300L))
+                                        operationQueue.addFirst(GattAction.Write(opModeChar, byteArrayOf(OPERATION_MODE_PLAYBACK)))
                                     } else {
-                                        Log.d(TAG, "Camera is ready to raise Wi-Fi AP (Operation Mode: 0x%02X). Queueing Network Type = 1 (AP mode).".format(mode))
-                                        val wlanService = gatt.getService(WLAN_SERVICE_UUID)
-                                        val netTypeChar = wlanService?.getCharacteristic(WLAN_NETWORK_TYPE_CHAR_UUID)
-                                        if (netTypeChar != null) {
-                                            operationQueue.addFirst(GattAction.Write(netTypeChar, byteArrayOf(NETWORK_TYPE_AP)))
+                                        val isStandby = mode == OPERATION_MODE_BLE_STARTUP.toInt() ||
+                                            mode == OPERATION_MODE_POWER_OFF_TRANSFER.toInt()
+
+                                        if (isStandby && opModePollRetries < 10 && opModeChar != null) {
+                                            opModePollRetries++
+                                            Log.d(TAG, "Camera is still in standby/boot mode (0x%02X). Waiting and retrying poll $opModePollRetries/10...".format(mode))
+                                            operationQueue.addFirst(GattAction.Read(opModeChar))
+                                            operationQueue.addFirst(GattAction.Delay(500L))
+                                        } else {
+                                            Log.d(TAG, "Camera is ready to raise Wi-Fi AP (Operation Mode: 0x%02X). Queueing Network Type = 1 (AP mode).".format(mode))
+                                            val wlanService = gatt.getService(WLAN_SERVICE_UUID)
+                                            val netTypeChar = wlanService?.getCharacteristic(WLAN_NETWORK_TYPE_CHAR_UUID)
+                                            if (netTypeChar != null) {
+                                                operationQueue.addFirst(GattAction.Write(netTypeChar, byteArrayOf(NETWORK_TYPE_AP)))
+                                            }
                                         }
                                     }
                                 }
@@ -542,6 +580,7 @@ class BleUtilImpl(
                     characteristic: BluetoothGattCharacteristic,
                     status: Int,
                 ) {
+                    if (isClosed.get()) return
                     Log.d(TAG, "onCharacteristicWrite uuid=${characteristic.uuid} status=$status")
                     if (characteristic.uuid == WLAN_NETWORK_TYPE_CHAR_UUID) {
                         if (status == BluetoothGatt.GATT_SUCCESS) {
@@ -550,8 +589,10 @@ class BleUtilImpl(
                         } else if (netTypeWriteRetries < 3) {
                             netTypeWriteRetries++
                             Log.d(TAG, "Network Type write rejected with status=$status; retrying write $netTypeWriteRetries/3 after 600ms delay...")
-                            operationQueue.addFirst(GattAction.Write(characteristic, byteArrayOf(NETWORK_TYPE_AP)))
-                            operationQueue.addFirst(GattAction.Delay(600L))
+                            synchronized(queueLock) {
+                                operationQueue.addFirst(GattAction.Write(characteristic, byteArrayOf(NETWORK_TYPE_AP)))
+                                operationQueue.addFirst(GattAction.Delay(600L))
+                            }
                         }
                     }
                     processNext(gatt)
@@ -561,7 +602,8 @@ class BleUtilImpl(
             gattRef = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
 
             continuation.invokeOnCancellation {
-                cancelWatchdog()
+                isClosed.set(true)
+                cancelPendingRunnables()
                 if (activeGatt !== gattRef) {
                     runCatching { gattRef?.disconnect() }
                     runCatching { gattRef?.close() }

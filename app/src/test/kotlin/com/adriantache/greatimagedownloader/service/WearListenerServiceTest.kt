@@ -117,6 +117,40 @@ class WearListenerServiceTest {
     }
 
     @Test
+    fun `START_SYNC message while session is already active is ignored and sends current status`() {
+        repository.wifiDetails = WifiDetails("GR_WIFI", "password123", null)
+        val dataTransferTool = DataTransferTool().apply {
+            serviceStateFlow.value = DataTransferTool.ServiceState.DOWNLOADING
+            widgetStateFlow.value = DataTransferTool.WidgetState.Downloading(1, 5)
+        }
+
+        stopKoin()
+        startKoin {
+            modules(
+                module {
+                    single<Repository> { repository }
+                    single { wearableSyncManager }
+                    single { dataTransferTool }
+                }
+            )
+        }
+
+        val service = Robolectric.buildService(WearListenerService::class.java).create().get()
+        val mockEvent = mockk<MessageEvent>(relaxed = true) {
+            io.mockk.every { path } returns WearConstants.PATH_START_SYNC
+            io.mockk.every { sourceNodeId } returns "watch_node_456"
+        }
+
+        service.onMessageReceived(mockEvent)
+
+        assertThat(shadowOf(service).nextStartedService).isNull()
+        assertThat(dataTransferTool.widgetStateFlow.value).isEqualTo(DataTransferTool.WidgetState.Downloading(1, 5))
+        verify {
+            wearableSyncManager.sendCurrentStatusToNode("watch_node_456")
+        }
+    }
+
+    @Test
     fun `STOP_SYNC message starts PhotoDownloadService with STOP action`() {
         val service = Robolectric.buildService(WearListenerService::class.java).create().get()
 

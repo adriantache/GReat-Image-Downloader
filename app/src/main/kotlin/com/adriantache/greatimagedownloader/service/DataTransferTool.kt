@@ -24,19 +24,24 @@ class DataTransferTool {
     val connectionAttemptFlow = MutableStateFlow(1)
     val cameraStatusFlow = MutableStateFlow<CameraStatus?>(null)
 
-    @Volatile
+    private val pendingLock = Any()
+
     var pendingPhotosToDownload: List<PhotoFile> = emptyList()
+        get() = synchronized(pendingLock) { field }
+        set(value) = synchronized(pendingLock) { field = value }
 
     fun emitImageProgress(info: PhotoDownloadInfo) {
         imageFlow.value = info
         imageUpdatesFlow.tryEmit(info)
     }
 
-    fun consumePendingPhotos(): List<PhotoFile> {
+    fun consumePendingPhotos(): List<PhotoFile> = synchronized(pendingLock) {
         val photos = pendingPhotosToDownload
         pendingPhotosToDownload = emptyList()
-        return photos
+        photos
     }
+
+    fun isSessionActive(): Boolean = serviceStateFlow.value != ServiceState.IDLE
 
     fun reset() {
         imageFlow.value = null

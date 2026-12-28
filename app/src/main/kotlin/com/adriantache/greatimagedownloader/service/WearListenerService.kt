@@ -58,10 +58,23 @@ class WearListenerService : WearableListenerService(), KoinComponent {
                     return
                 }
 
+                val dataTransferTool = getKoin().getOrNull<DataTransferTool>()
+                val isAlreadyActive = dataTransferTool != null && (
+                    dataTransferTool.serviceStateFlow.value != DataTransferTool.ServiceState.IDLE ||
+                        dataTransferTool.widgetStateFlow.value is DataTransferTool.WidgetState.Connecting ||
+                        dataTransferTool.widgetStateFlow.value is DataTransferTool.WidgetState.Checking ||
+                        dataTransferTool.widgetStateFlow.value is DataTransferTool.WidgetState.Downloading ||
+                        dataTransferTool.widgetStateFlow.value is DataTransferTool.WidgetState.Stopping
+                    )
+                if (isAlreadyActive) {
+                    Log.d(TAG, "PATH_START_SYNC ignored: session already active (serviceState=${dataTransferTool.serviceStateFlow.value})")
+                    wearableSyncManager.sendCurrentStatusToNode(messageEvent.sourceNodeId)
+                    return
+                }
+
                 val serviceIntent = Intent(this, PhotoDownloadService::class.java).apply {
                     action = PhotoDownloadService.Actions.QUICK_DOWNLOAD.name
                 }
-                val dataTransferTool = getKoin().getOrNull<DataTransferTool>()
                 dataTransferTool?.widgetStateFlow?.value = DataTransferTool.WidgetState.Connecting("BT…")
                 ContextCompat.startForegroundService(this, serviceIntent)
             }
