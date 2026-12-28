@@ -2,17 +2,22 @@ name: Android CI
 
 on:
   push:
-    branches: [ "master" ]
+    branches: [ "master", "main" ]
+    tags:
+      - "[0-9]*.[0-9]*.[0-9]*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
   pull_request:
-    branches: [ "master" ]
+    branches: [ "master", "main" ]
   release:
     types: [ published ]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
+    if: github.event_name != 'release' && !startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - name: Checking out branch
@@ -30,12 +35,16 @@ jobs:
         run: ./gradlew test
 
   release:
-    name: Build and Publish Release APK
-    needs: build
-    if: github.event_name == 'release'
+    name: Build and Publish Release APKs
+    if: github.event_name == 'release' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref_name }}
+      cancel-in-progress: false
     steps:
-      - name: Checking out branch
+      - name: Checking out ref
         uses: actions/checkout@v7
 
       - name: Setup Shared Android Environment
@@ -46,12 +55,70 @@ jobs:
           keystore-alias: ${{ secrets.RELEASE_KEYSTORE_ALIAS }}
           key-password: ${{ secrets.RELEASE_KEY_PASSWORD }}
 
-      - name: Build Release APK
-        run: ./gradlew assembleRelease
+      - name: Run Tests and Build Release APKs
+        run: ./gradlew test assembleRelease
+
+      - name: Verify Signed APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::Could not find apksigner in $SDK_ROOT/build-tools"
+            exit 1
+          fi
+          echo "Using apksigner: $APKSIGNER"
+
+          for module in app wear; do
+            shopt -s nullglob
+            apks=("$module"/build/outputs/apk/release/*.apk)
+            shopt -u nullglob
+            if [ "${#apks[@]}" -eq 0 ]; then
+              echo "::error::No release APK found for module '$module'"
+              exit 1
+            fi
+            for apk in "${apks[@]}"; do
+              if [[ "$apk" == *-unsigned.apk ]]; then
+                echo "::error::Unsigned APK found: $apk"
+                exit 1
+              fi
+              echo "Verifying signed APK: $apk"
+              "$APKSIGNER" verify --verbose --print-certs "$apk"
+            done
+          done
+
+      - name: Determine Release Metadata
+        id: release_meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_NAME: ${{ github.ref_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          if [ "$EVENT_NAME" = "release" ]; then
+            echo "generate_release_notes=false" >> "$GITHUB_OUTPUT"
+            if [ "$RELEASE_PRERELEASE" = "true" ]; then
+              echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "generate_release_notes=true" >> "$GITHUB_OUTPUT"
+            if [[ "$TAG_NAME" == *-* ]]; then
+              echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: ${{ steps.release_meta.outputs.generate_release_notes == 'true' }}
+          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
           files: |
             app/build/outputs/apk/release/*.apk
             wear/build/outputs/apk/release/*.apk
